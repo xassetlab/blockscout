@@ -3,20 +3,37 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
   use EthereumJSONRPC.Case, async: false
   use BlockScoutWeb.ConnCase
   use BlockScoutWeb.ChannelCase, async: false
-  use Utils.CompileTimeEnvHelper, bridged_tokens_enabled: [:explorer, [Explorer.Chain.BridgedToken, :enabled]]
+
+  use Utils.CompileTimeEnvHelper,
+    bridged_tokens_enabled: [:explorer, [Explorer.Chain.BridgedToken, :enabled]]
 
   import Mox
-  import Ecto.Query, only: [from: 2]
+  import Ecto.Query, only: [from: 2], warn: false
 
   alias Explorer.{Repo, TestHelper}
 
-  alias Explorer.Chain.{Address, Block, Token, Token.Instance, TokenTransfer}
+  alias Explorer.Chain.{
+    Address,
+    Block,
+    Token,
+    Token.Instance,
+    Token.UIMultiplierChange,
+    TokenTransfer
+  }
+
   alias Explorer.Chain.Address.CurrentTokenBalance
+  alias Explorer.Chain.Cache.BackgroundMigrations
   alias Explorer.Chain.Cache.Counters.TokenCountersConsolidator
   alias Explorer.Chain.Events.Subscriber
 
-  alias Indexer.Fetcher.OnDemand.TokenInstanceMetadataRefetch, as: TokenInstanceMetadataRefetchOnDemand
-  alias Indexer.Fetcher.OnDemand.NFTCollectionMetadataRefetch, as: NFTCollectionMetadataRefetchOnDemand
+  alias Indexer.Fetcher.OnDemand.TokenInstanceMetadataRefetch,
+    as: TokenInstanceMetadataRefetchOnDemand
+
+  alias Indexer.Fetcher.OnDemand.NFTCollectionMetadataRefetch,
+    as: NFTCollectionMetadataRefetchOnDemand
+
+  @one Decimal.new("1000000000000000000")
+  @two Decimal.new("2000000000000000000")
 
   describe "/tokens/{address_hash}" do
     test "get 404 on non existing address", %{conn: conn} do
@@ -49,6 +66,220 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       assert response = json_response(request, 200)
 
       compare_item(token, response)
+    end
+
+    test "burned supply is null without indexed burn address balances", %{conn: conn} do
+      token = insert(:token, type: "ERC-20", total_supply: 1000)
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}")
+
+      assert %{
+               "burn_address_balances" => nil,
+               "burned_supply" => nil,
+               "calculated_circulating_supply" => nil
+             } = json_response(request, 200)
+    end
+
+    test "burned supply sums the burn address balances", %{conn: conn} do
+      token = insert(:token, type: "ERC-20", total_supply: 1000, total_supply_updated_at_block: 10)
+      insert_burn_address_balances(token, zero: {300, 10}, dead: {200, 8})
+
+      dead_address_hash = dead_address_checksum()
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}")
+
+      assert %{
+               "burn_address_balances" => [
+                 %{"address_hash" => "0x0000000000000000000000000000000000000000", "value" => "300"},
+                 %{"address_hash" => ^dead_address_hash, "value" => "200"}
+               ],
+               "burned_supply" => "500",
+               "calculated_circulating_supply" => "500"
+             } = json_response(request, 200)
+    end
+
+    test "calculated circulating supply is null when the dead address balance is newer than total supply",
+         %{conn: conn} do
+      # a transfer to the dead address at block 12, after the total supply read at block 10
+      token = insert(:token, type: "ERC-20", total_supply: 1000, total_supply_updated_at_block: 10)
+      insert_burn_address_balances(token, zero: {300, 10}, dead: {200, 12})
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}")
+
+      assert %{"burned_supply" => "500", "calculated_circulating_supply" => nil} = json_response(request, 200)
+    end
+
+    test "a balance kept from an earlier block but not fetched at its latest transfer is not used", %{conn: conn} do
+      # the dead address had a transfer at block 9: its row moved to block 9 and
+      # still holds the block 5 value until the new balance is read
+      token = insert(:token, type: "ERC-20", total_supply: 1000, total_supply_updated_at_block: 10)
+      insert_burn_address_balances(token, zero: {300, 10})
+      dead = insert(:address, hash: "0x000000000000000000000000000000000000dEaD")
+
+      insert(:address_current_token_balance,
+        address: dead,
+        token_contract_address_hash: token.contract_address_hash,
+        token_type: "ERC-20",
+        value: 10,
+        value_fetched_at: nil,
+        block_number: 9
+      )
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}")
+
+      assert %{
+               "burn_address_balances" => [
+                 %{"address_hash" => "0x0000000000000000000000000000000000000000", "value" => "300"}
+               ],
+               "burned_supply" => nil,
+               "calculated_circulating_supply" => nil
+             } = json_response(request, 200)
+    end
+
+    test "burned supply is null while a burn address balance is not indexed yet", %{conn: conn} do
+      token = insert(:token, type: "ERC-20", total_supply: 1000, total_supply_updated_at_block: 10)
+      insert_burn_address_balances(token, dead: {250, 5})
+
+      dead_address_hash = dead_address_checksum()
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}")
+
+      assert %{
+               "burn_address_balances" => [
+                 %{"address_hash" => ^dead_address_hash, "value" => "250"}
+               ],
+               "burned_supply" => nil,
+               "calculated_circulating_supply" => nil
+             } = json_response(request, 200)
+    end
+
+    test "an unfetched burn address balance counts as not indexed", %{conn: conn} do
+      token = insert(:token, type: "ERC-20", total_supply: 1000, total_supply_updated_at_block: 10)
+      insert_burn_address_balances(token, zero: {nil, 5}, dead: {250, 5})
+
+      dead_address_hash = dead_address_checksum()
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}")
+
+      assert %{
+               "burn_address_balances" => [
+                 %{"address_hash" => ^dead_address_hash, "value" => "250"}
+               ],
+               "burned_supply" => nil,
+               "calculated_circulating_supply" => nil
+             } = json_response(request, 200)
+    end
+
+    test "calculated circulating supply is null when the zero address balance is newer than total supply",
+         %{conn: conn} do
+      # a mint or burn at block 11 that the total supply read at block 10 may not include
+      token = insert(:token, type: "ERC-20", total_supply: 1000, total_supply_updated_at_block: 10)
+      insert_burn_address_balances(token, zero: {300, 11}, dead: {200, 5})
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}")
+
+      assert %{"burned_supply" => "500", "calculated_circulating_supply" => nil} = json_response(request, 200)
+    end
+
+    test "calculated circulating supply is null when total supply was never read at a known block", %{conn: conn} do
+      token = insert(:token, type: "ERC-20", total_supply: 1000, total_supply_updated_at_block: nil)
+      insert_burn_address_balances(token, zero: {300, 1}, dead: {200, 1})
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}")
+
+      assert %{"burned_supply" => "500", "calculated_circulating_supply" => nil} = json_response(request, 200)
+    end
+
+    test "burned and circulating supply stay exact beyond 28 significant digits", %{conn: conn} do
+      # 10^28 + 8 and 10^28 + 5: the default Decimal context would round the sum
+      token =
+        insert(:token,
+          type: "ERC-20",
+          total_supply: Decimal.new("10000000000000000000000000008"),
+          total_supply_updated_at_block: 10
+        )
+
+      insert_burn_address_balances(token,
+        zero: {Decimal.new("10000000000000000000000000000"), 10},
+        dead: {Decimal.new(5), 10}
+      )
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}")
+
+      assert %{
+               "burned_supply" => "10000000000000000000000000005",
+               "calculated_circulating_supply" => "3"
+             } = json_response(request, 200)
+    end
+
+    test "calculated circulating supply is null when burned supply exceeds total supply", %{conn: conn} do
+      token = insert(:token, type: "ERC-20", total_supply: 100, total_supply_updated_at_block: 10)
+      insert_burn_address_balances(token, zero: {300, 10}, dead: {0, 10})
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}")
+
+      assert %{"burned_supply" => "300", "calculated_circulating_supply" => nil} = json_response(request, 200)
+    end
+
+    test "burned supply is null for an NFT token", %{conn: conn} do
+      token = insert(:token, type: "ERC-721", total_supply: 100)
+      dead = insert(:address, hash: "0x000000000000000000000000000000000000dEaD")
+
+      insert(:address_current_token_balance,
+        address: dead,
+        token_contract_address_hash: token.contract_address_hash,
+        token_type: "ERC-721",
+        value: 3
+      )
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}")
+
+      assert %{"burn_address_balances" => nil, "burned_supply" => nil, "calculated_circulating_supply" => nil} =
+               json_response(request, 200)
+    end
+
+    test "get token without ERC-8056 support", %{conn: conn} do
+      token = insert(:token)
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}")
+
+      assert %{
+               "ui_multiplier" => nil,
+               "new_ui_multiplier" => nil,
+               "ui_multiplier_effective_at" => nil
+             } =
+               json_response(request, 200)
+    end
+
+    test "get ERC-8056 token with a pending multiplier change", %{conn: conn} do
+      token =
+        insert(:token,
+          ui_multiplier: Decimal.new("1000000000000000000"),
+          new_ui_multiplier: Decimal.new("2000000000000000000"),
+          ui_multiplier_effective_at: DateTime.add(DateTime.utc_now(), 1, :hour)
+        )
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}")
+
+      assert %{
+               "ui_multiplier" => "1000000000000000000",
+               "new_ui_multiplier" => "2000000000000000000"
+             } = json_response(request, 200)
+    end
+
+    test "get ERC-8056 token whose scheduled multiplier change has matured", %{conn: conn} do
+      # the change takes effect with no transaction on chain and no write to the
+      # database: the response has to follow the clock, not the stored column
+      token =
+        insert(:token,
+          ui_multiplier: Decimal.new("1000000000000000000"),
+          new_ui_multiplier: Decimal.new("2000000000000000000"),
+          ui_multiplier_effective_at: DateTime.add(DateTime.utc_now(), -1, :hour)
+        )
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}")
+
+      assert %{"ui_multiplier" => "2000000000000000000"} = json_response(request, 200)
     end
   end
 
@@ -84,6 +315,30 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
       assert response["transfers_count"] == "0"
       assert response["token_holders_count"] == "0"
+      assert response["ui_multiplier_changes_count"] == "0"
+    end
+
+    test "counts the ERC-8056 multiplier changes of the token", %{conn: conn} do
+      token = insert(:token, ui_multiplier: Decimal.new("2000000000000000000"))
+      block = insert(:block, number: 100)
+      reorged = insert(:block, number: 101, consensus: false)
+
+      for {block, log_index} <- [{block, 0}, {block, 1}, {reorged, 0}] do
+        insert(:token_ui_multiplier_change,
+          token: token,
+          block: block,
+          block_number: block.number,
+          log_index: log_index,
+          old_multiplier: Decimal.new("1000000000000000000"),
+          new_multiplier: Decimal.new("2000000000000000000"),
+          effective_at: ~U[2026-06-01 00:00:00.000000Z]
+        )
+      end
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/counters")
+
+      # the change of the reorged block is not listed, so it is not counted
+      assert %{"ui_multiplier_changes_count" => "2"} = json_response(request, 200)
     end
 
     test "get not zero counters", %{conn: conn} do
@@ -156,6 +411,43 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       assert %{"items" => [], "next_page_params" => nil} = json_response(request, 200)
     end
 
+    test "total carries the ERC-8056 multiplier as of the transfer, not the current one", %{
+      conn: conn
+    } do
+      # the token doubled on 2026-06-01; a transfer from before that has to keep
+      # showing the multiplier its holders saw at the time
+      token =
+        insert(:token,
+          ui_multiplier: Decimal.new("2000000000000000000"),
+          new_ui_multiplier: Decimal.new("2000000000000000000"),
+          ui_multiplier_effective_at: ~U[2026-06-01 00:00:00.000000Z]
+        )
+
+      insert(:token_ui_multiplier_change,
+        token: token,
+        block_number: 100,
+        log_index: 0,
+        old_multiplier: Decimal.new("1000000000000000000"),
+        new_multiplier: Decimal.new("2000000000000000000"),
+        effective_at: ~U[2026-06-01 00:00:00.000000Z]
+      )
+
+      block = insert(:block, number: 150, timestamp: ~U[2026-05-01 00:00:00.000000Z])
+      transaction = :transaction |> insert() |> with_block(block)
+
+      insert(:token_transfer,
+        transaction: transaction,
+        block: block,
+        block_number: block.number,
+        token_contract_address: token.contract_address
+      )
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/transfers")
+
+      assert %{"items" => [%{"total" => total}]} = json_response(request, 200)
+      assert total["ui_multiplier"] == "1000000000000000000"
+    end
+
     test "check pagination", %{conn: conn} do
       token = insert(:token)
 
@@ -175,7 +467,11 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       assert response = json_response(request, 200)
 
       request_2nd_page =
-        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/transfers", response["next_page_params"])
+        get(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/transfers",
+          response["next_page_params"]
+        )
 
       assert response_2nd_page = json_response(request_2nd_page, 200)
 
@@ -187,7 +483,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
       id = 0
 
-      insert(:token_instance, token_id: id, token_contract_address_hash: token.contract_address_hash)
+      insert(:token_instance,
+        token_id: id,
+        token_contract_address_hash: token.contract_address_hash
+      )
 
       tt =
         for _ <- 0..50 do
@@ -206,14 +505,18 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
       token_transfers =
         for i <- tt do
-          %TokenTransfer{i | token_ids: [id], amount: Decimal.new(1275)}
+          %{i | token_ids: [id], amount: Decimal.new(1275)}
         end
 
       request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/transfers")
       assert response = json_response(request, 200)
 
       request_2nd_page =
-        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/transfers", response["next_page_params"])
+        get(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/transfers",
+          response["next_page_params"]
+        )
 
       assert response_2nd_page = json_response(request_2nd_page, 200)
 
@@ -241,7 +544,11 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       assert response = json_response(request, 200)
 
       request_2nd_page =
-        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/transfers", response["next_page_params"])
+        get(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/transfers",
+          response["next_page_params"]
+        )
 
       assert response_2nd_page = json_response(request_2nd_page, 200)
 
@@ -265,14 +572,18 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
       token_transfers =
         for i <- 0..50 do
-          %TokenTransfer{tt | token_ids: [i], amount: i}
+          %{tt | token_ids: [i], amount: i}
         end
 
       request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/transfers")
       assert response = json_response(request, 200)
 
       request_2nd_page =
-        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/transfers", response["next_page_params"])
+        get(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/transfers",
+          response["next_page_params"]
+        )
 
       assert response_2nd_page = json_response(request_2nd_page, 200)
 
@@ -298,7 +609,7 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
       token_transfers_1 =
         for i <- 0..24 do
-          %TokenTransfer{tt_1 | token_ids: [i], amount: i}
+          %{tt_1 | token_ids: [i], amount: i}
         end
 
       transaction_2 = insert(:transaction, input: "0xabcd010203040506") |> with_block()
@@ -316,7 +627,7 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
       token_transfers_2 =
         for i <- 25..49 do
-          %TokenTransfer{tt_2 | token_ids: [i], amount: i}
+          %{tt_2 | token_ids: [i], amount: i}
         end
 
       tt_3 =
@@ -334,11 +645,19 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       assert response = json_response(request, 200)
 
       request_2nd_page =
-        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/transfers", response["next_page_params"])
+        get(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/transfers",
+          response["next_page_params"]
+        )
 
       assert response_2nd_page = json_response(request_2nd_page, 200)
 
-      check_paginated_response(response, response_2nd_page, token_transfers_1 ++ token_transfers_2 ++ [tt_3])
+      check_paginated_response(
+        response,
+        response_2nd_page,
+        token_transfers_1 ++ token_transfers_2 ++ [tt_3]
+      )
     end
 
     test "check that pagination works fine with 1155 batches #3", %{conn: conn} do
@@ -359,7 +678,7 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
       token_transfers_1 =
         for i <- 0..24 do
-          %TokenTransfer{tt_1 | token_ids: [i], amount: i}
+          %{tt_1 | token_ids: [i], amount: i}
         end
 
       transaction_2 = insert(:transaction, input: "0xabcd010203040506") |> with_block()
@@ -377,18 +696,26 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
       token_transfers_2 =
         for i <- 25..50 do
-          %TokenTransfer{tt_2 | token_ids: [i], amount: i}
+          %{tt_2 | token_ids: [i], amount: i}
         end
 
       request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/transfers")
       assert response = json_response(request, 200)
 
       request_2nd_page =
-        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/transfers", response["next_page_params"])
+        get(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/transfers",
+          response["next_page_params"]
+        )
 
       assert response_2nd_page = json_response(request_2nd_page, 200)
 
-      check_paginated_response(response, response_2nd_page, token_transfers_1 ++ token_transfers_2)
+      check_paginated_response(
+        response,
+        response_2nd_page,
+        token_transfers_1 ++ token_transfers_2
+      )
     end
   end
 
@@ -423,6 +750,52 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       assert %{"items" => [], "next_page_params" => nil} = json_response(request, 200)
     end
 
+    test "lists the burn addresses of a fungible token and flags them", %{conn: conn} do
+      token = insert(:token, type: "ERC-20")
+      zero = insert(:address, hash: "0x0000000000000000000000000000000000000000")
+      dead = insert(:address, hash: "0x000000000000000000000000000000000000dEaD")
+
+      for {address, value} <- [{zero, 300}, {dead, 200}] do
+        insert(:address_current_token_balance,
+          address: address,
+          token_contract_address_hash: token.contract_address_hash,
+          token_type: "ERC-20",
+          value: value
+        )
+      end
+
+      holder =
+        insert(:address_current_token_balance,
+          token_contract_address_hash: token.contract_address_hash,
+          token_type: "ERC-20",
+          value: 100
+        )
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/holders")
+      assert %{"items" => items} = json_response(request, 200)
+
+      assert [
+               {Address.checksum(zero.hash), true},
+               {Address.checksum(dead.hash), true},
+               {Address.checksum(holder.address_hash), false}
+             ] == Enum.map(items, &{&1["address"]["hash"], &1["is_burn_address"]})
+    end
+
+    test "does not list the zero address of an NFT token", %{conn: conn} do
+      token = insert(:token, type: "ERC-721")
+      zero = insert(:address, hash: "0x0000000000000000000000000000000000000000")
+
+      insert(:address_current_token_balance,
+        address: zero,
+        token_contract_address_hash: token.contract_address_hash,
+        token_type: "ERC-721",
+        value: 3
+      )
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/holders")
+      assert %{"items" => []} = json_response(request, 200)
+    end
+
     test "check pagination", %{conn: conn} do
       token = insert(:token)
 
@@ -439,7 +812,42 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       assert response = json_response(request, 200)
 
       request_2nd_page =
-        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/holders", response["next_page_params"])
+        get(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/holders",
+          response["next_page_params"]
+        )
+
+      assert response_2nd_page = json_response(request_2nd_page, 200)
+
+      check_holders_paginated_response(response, response_2nd_page, token_balances)
+    end
+
+    test "paginates holders with balances close to the uint256 maximum", %{conn: conn} do
+      token = insert(:token)
+      max_uint256 = Bitwise.bsl(1, 256) - 1
+
+      token_balances =
+        for offset <- 50..0//-1 do
+          insert(
+            :address_current_token_balance,
+            token_contract_address_hash: token.contract_address_hash,
+            value: max_uint256 - offset
+          )
+        end
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/holders")
+      assert response = json_response(request, 200)
+
+      assert %{"value" => value} = response["next_page_params"]
+      assert String.length(value) == 78
+
+      request_2nd_page =
+        get(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/holders",
+          response["next_page_params"]
+        )
 
       assert response_2nd_page = json_response(request_2nd_page, 200)
 
@@ -463,11 +871,169 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       assert response = json_response(request, 200)
 
       request_2nd_page =
-        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/holders", response["next_page_params"])
+        get(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/holders",
+          response["next_page_params"]
+        )
 
       assert response_2nd_page = json_response(request_2nd_page, 200)
 
       check_holders_paginated_response(response, response_2nd_page, token_balances)
+    end
+  end
+
+  describe "/tokens/{address_hash}/ui-multiplier-changes" do
+    test "get 404 on non existing address", %{conn: conn} do
+      token = build(:token)
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/ui-multiplier-changes")
+
+      assert %{"message" => "Not found"} = json_response(request, 404)
+    end
+
+    test "get 422 on invalid address", %{conn: conn} do
+      request = get(conn, "/api/v2/tokens/0x/ui-multiplier-changes")
+
+      assert %{
+               "errors" => [
+                 %{
+                   "detail" => "Invalid format. Expected ~r/^0x([A-Fa-f0-9]{40})$/",
+                   "source" => %{"pointer" => "/address_hash_param"},
+                   "title" => "Invalid value"
+                 }
+               ]
+             } = json_response(request, 422)
+    end
+
+    test "is empty for a token without ERC-8056 support", %{conn: conn} do
+      token = insert(:token)
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/ui-multiplier-changes")
+
+      assert %{"items" => [], "next_page_params" => nil} = json_response(request, 200)
+    end
+
+    test "lists the history newest first, with the transaction and the moment of each change", %{
+      conn: conn
+    } do
+      token = insert(:token, ui_multiplier: @two)
+      block = insert(:block, number: 100, timestamp: ~U[2026-03-01 00:00:00.000000Z])
+      transaction = :transaction |> insert() |> with_block(block)
+
+      insert(:token_ui_multiplier_change,
+        token: token,
+        block: block,
+        block_number: block.number,
+        log_index: 3,
+        transaction_hash: transaction.hash,
+        old_multiplier: @one,
+        new_multiplier: @two,
+        effective_at: ~U[2026-03-05 00:00:00.000000Z]
+      )
+
+      older = insert(:block, number: 50, timestamp: ~U[2026-01-01 00:00:00.000000Z])
+
+      insert(:token_ui_multiplier_change,
+        token: token,
+        block: older,
+        block_number: older.number,
+        log_index: 0,
+        old_multiplier: @one,
+        new_multiplier: @one,
+        effective_at: ~U[2026-01-05 00:00:00.000000Z]
+      )
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/ui-multiplier-changes")
+
+      assert %{"items" => [newest, oldest], "next_page_params" => nil} =
+               json_response(request, 200)
+
+      assert %{
+               "block_number" => 100,
+               "log_index" => 3,
+               "old_multiplier" => "1000000000000000000",
+               "new_multiplier" => "2000000000000000000"
+             } = newest
+
+      assert newest["block_hash"] == to_string(block.hash)
+      assert newest["transaction_hash"] == to_string(transaction.hash)
+      assert newest["timestamp"] == "2026-03-01T00:00:00.000000Z"
+      assert newest["effective_at"] == "2026-03-05T00:00:00.000000Z"
+
+      assert %{"block_number" => 50, "log_index" => 0, "transaction_hash" => nil} = oldest
+    end
+
+    test "keeps a change that is announced but not yet in force", %{conn: conn} do
+      token = insert(:token, ui_multiplier: @one)
+      block = insert(:block, number: 100)
+      effective_at = DateTime.add(DateTime.utc_now(), 1, :hour)
+
+      insert(:token_ui_multiplier_change,
+        token: token,
+        block: block,
+        block_number: block.number,
+        log_index: 0,
+        old_multiplier: @one,
+        new_multiplier: @two,
+        effective_at: effective_at
+      )
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/ui-multiplier-changes")
+
+      assert %{"items" => [%{"new_multiplier" => "2000000000000000000"}]} =
+               json_response(request, 200)
+    end
+
+    test "leaves out a change whose block lost consensus", %{conn: conn} do
+      token = insert(:token, ui_multiplier: @two)
+      reorged = insert(:block, number: 100, consensus: false)
+
+      insert(:token_ui_multiplier_change,
+        token: token,
+        block: reorged,
+        block_number: reorged.number,
+        log_index: 0,
+        old_multiplier: @one,
+        new_multiplier: @two,
+        effective_at: ~U[2026-03-05 00:00:00.000000Z]
+      )
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/ui-multiplier-changes")
+
+      assert %{"items" => [], "next_page_params" => nil} = json_response(request, 200)
+    end
+
+    test "check pagination", %{conn: conn} do
+      token = insert(:token, ui_multiplier: @two)
+      block = insert(:block, number: 100)
+
+      changes =
+        for log_index <- 0..50 do
+          insert(:token_ui_multiplier_change,
+            token: token,
+            block: block,
+            block_number: block.number,
+            log_index: log_index,
+            old_multiplier: @one,
+            new_multiplier: @two,
+            effective_at: ~U[2026-03-05 00:00:00.000000Z]
+          )
+        end
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/ui-multiplier-changes")
+      assert response = json_response(request, 200)
+
+      request_2nd_page =
+        get(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/ui-multiplier-changes",
+          response["next_page_params"]
+        )
+
+      assert response_2nd_page = json_response(request_2nd_page, 200)
+
+      check_paginated_response(response, response_2nd_page, changes)
     end
   end
 
@@ -484,15 +1050,23 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
     defp check_tokens_pagination(tokens, conn, additional_params \\ %{}) do
       request = get(conn, "/api/v2/tokens", additional_params)
       assert response = json_response(request, 200)
-      request_2nd_page = get(conn, "/api/v2/tokens", additional_params |> Map.merge(response["next_page_params"]))
+
+      request_2nd_page =
+        get(conn, "/api/v2/tokens", additional_params |> Map.merge(response["next_page_params"]))
+
       assert response_2nd_page = json_response(request_2nd_page, 200)
       check_paginated_response(response, response_2nd_page, tokens)
 
       # by fiat_value
-      tokens_ordered_by_fiat_value = Enum.sort(tokens, &(Decimal.compare(&1.fiat_value, &2.fiat_value) in [:eq, :lt]))
+      tokens_ordered_by_fiat_value =
+        Enum.sort(tokens, &(Decimal.compare(&1.fiat_value, &2.fiat_value) in [:eq, :lt]))
 
       request_ordered_by_fiat_value =
-        get(conn, "/api/v2/tokens", additional_params |> Map.merge(%{"sort" => "fiat_value", "order" => "desc"}))
+        get(
+          conn,
+          "/api/v2/tokens",
+          additional_params |> Map.merge(%{"sort" => "fiat_value", "order" => "desc"})
+        )
 
       assert response_ordered_by_fiat_value = json_response(request_ordered_by_fiat_value, 200)
 
@@ -505,7 +1079,8 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
           |> Map.merge(response_ordered_by_fiat_value["next_page_params"])
         )
 
-      assert response_ordered_by_fiat_value_2nd_page = json_response(request_ordered_by_fiat_value_2nd_page, 200)
+      assert response_ordered_by_fiat_value_2nd_page =
+               json_response(request_ordered_by_fiat_value_2nd_page, 200)
 
       check_paginated_response(
         response_ordered_by_fiat_value,
@@ -513,13 +1088,18 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         tokens_ordered_by_fiat_value
       )
 
-      tokens_ordered_by_fiat_value_asc =
-        Enum.sort(tokens, &(Decimal.compare(&1.fiat_value, &2.fiat_value) in [:eq, :gt]))
+      # the ascending order is the exact reverse of the descending one, the ties included
+      tokens_ordered_by_fiat_value_asc = Enum.reverse(tokens_ordered_by_fiat_value)
 
       request_ordered_by_fiat_value_asc =
-        get(conn, "/api/v2/tokens", additional_params |> Map.merge(%{"sort" => "fiat_value", "order" => "asc"}))
+        get(
+          conn,
+          "/api/v2/tokens",
+          additional_params |> Map.merge(%{"sort" => "fiat_value", "order" => "asc"})
+        )
 
-      assert response_ordered_by_fiat_value_asc = json_response(request_ordered_by_fiat_value_asc, 200)
+      assert response_ordered_by_fiat_value_asc =
+               json_response(request_ordered_by_fiat_value_asc, 200)
 
       request_ordered_by_fiat_value_asc_2nd_page =
         get(
@@ -543,7 +1123,11 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       tokens_ordered_by_holders = Enum.sort(tokens, &(&1.holder_count <= &2.holder_count))
 
       request_ordered_by_holders =
-        get(conn, "/api/v2/tokens", additional_params |> Map.merge(%{"sort" => "holders_count", "order" => "desc"}))
+        get(
+          conn,
+          "/api/v2/tokens",
+          additional_params |> Map.merge(%{"sort" => "holders_count", "order" => "desc"})
+        )
 
       assert response_ordered_by_holders = json_response(request_ordered_by_holders, 200)
 
@@ -556,7 +1140,8 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
           |> Map.merge(response_ordered_by_holders["next_page_params"])
         )
 
-      assert response_ordered_by_holders_2nd_page = json_response(request_ordered_by_holders_2nd_page, 200)
+      assert response_ordered_by_holders_2nd_page =
+               json_response(request_ordered_by_holders_2nd_page, 200)
 
       check_paginated_response(
         response_ordered_by_holders,
@@ -564,10 +1149,14 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         tokens_ordered_by_holders
       )
 
-      tokens_ordered_by_holders_asc = Enum.sort(tokens, &(&1.holder_count >= &2.holder_count))
+      tokens_ordered_by_holders_asc = Enum.reverse(tokens_ordered_by_holders)
 
       request_ordered_by_holders_asc =
-        get(conn, "/api/v2/tokens", additional_params |> Map.merge(%{"sort" => "holders_count", "order" => "asc"}))
+        get(
+          conn,
+          "/api/v2/tokens",
+          additional_params |> Map.merge(%{"sort" => "holders_count", "order" => "asc"})
+        )
 
       assert response_ordered_by_holders_asc = json_response(request_ordered_by_holders_asc, 200)
 
@@ -580,7 +1169,8 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
           |> Map.merge(response_ordered_by_holders_asc["next_page_params"])
         )
 
-      assert response_ordered_by_holders_asc_2nd_page = json_response(request_ordered_by_holders_asc_2nd_page, 200)
+      assert response_ordered_by_holders_asc_2nd_page =
+               json_response(request_ordered_by_holders_asc_2nd_page, 200)
 
       check_paginated_response(
         response_ordered_by_holders_asc,
@@ -601,7 +1191,8 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
           additional_params |> Map.merge(%{"sort" => "circulating_market_cap", "order" => "desc"})
         )
 
-      assert response_ordered_by_circulating_market_cap = json_response(request_ordered_by_circulating_market_cap, 200)
+      assert response_ordered_by_circulating_market_cap =
+               json_response(request_ordered_by_circulating_market_cap, 200)
 
       request_ordered_by_circulating_market_cap_2nd_page =
         get(
@@ -622,7 +1213,7 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       )
 
       tokens_ordered_by_circulating_market_cap_asc =
-        Enum.sort(tokens, &(&1.circulating_market_cap >= &2.circulating_market_cap))
+        Enum.reverse(tokens_ordered_by_circulating_market_cap)
 
       request_ordered_by_circulating_market_cap_asc =
         get(
@@ -757,6 +1348,30 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       check_tokens_pagination(erc_1155_tokens |> Enum.reverse(), conn, %{"type" => "ERC-1155"})
       check_tokens_pagination(erc_404_tokens |> Enum.reverse(), conn, %{"type" => "ERC-404"})
       check_tokens_pagination(erc_7984_tokens |> Enum.reverse(), conn, %{"type" => "ERC-7984"})
+    end
+
+    test "ERC-8056 is a type of its own, kept apart from ERC-20", %{conn: conn} do
+      erc_20_token = insert(:token)
+
+      erc_8056_token =
+        insert(:token, type: "ERC-8056", ui_multiplier: Decimal.new("2000000000000000000"))
+
+      erc_20_hash = Address.checksum(erc_20_token.contract_address_hash)
+      erc_8056_hash = Address.checksum(erc_8056_token.contract_address_hash)
+
+      # asking for ERC-20 must not widen to ERC-8056
+      assert %{"items" => [%{"address_hash" => ^erc_20_hash, "type" => "ERC-20"}]} =
+               conn |> get("/api/v2/tokens", %{"type" => "ERC-20"}) |> json_response(200)
+
+      assert %{"items" => [%{"address_hash" => ^erc_8056_hash, "type" => "ERC-8056"}]} =
+               conn |> get("/api/v2/tokens", %{"type" => "ERC-8056"}) |> json_response(200)
+
+      # a caller after every fungible token has to ask for both
+      assert %{"items" => both} =
+               conn |> get("/api/v2/tokens", %{"type" => "ERC-20,ERC-8056"}) |> json_response(200)
+
+      assert both |> Enum.map(& &1["address_hash"]) |> Enum.sort() ==
+               Enum.sort([erc_20_hash, erc_8056_hash])
     end
 
     test "tokens are filtered by multiple type", %{conn: conn} do
@@ -990,6 +1605,109 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
     end
   end
 
+  describe "/tokens read in two parts by market data" do
+    setup do
+      initial_fetcher_enabled = :persistent_term.get(:market_token_fetcher_enabled, false)
+      :persistent_term.put(:market_token_fetcher_enabled, true)
+
+      initial_hide_scam_addresses = Application.get_env(:block_scout_web, :hide_scam_addresses)
+      Application.put_env(:block_scout_web, :hide_scam_addresses, true)
+
+      on_exit(fn ->
+        :persistent_term.put(:market_token_fetcher_enabled, initial_fetcher_enabled)
+        Application.put_env(:block_scout_web, :hide_scam_addresses, initial_hide_scam_addresses)
+        set_tokens_list_indexes_finished(false)
+      end)
+
+      # Every combination of the market columns, with ties in each sorted column,
+      # so that the pages cross from one part of the list to the other.
+      tokens =
+        for i <- 0..41 do
+          {circulating_market_cap, fiat_value} =
+            case rem(i, 6) do
+              1 -> {div(i, 12) * 100, nil}
+              3 -> {nil, div(i, 12) + 1}
+              5 -> {div(i, 12) * 100, div(i, 18) + 1}
+              _ -> {nil, nil}
+            end
+
+          insert(:token,
+            circulating_market_cap: circulating_market_cap,
+            fiat_value: fiat_value,
+            holder_count: Enum.at([nil, 0, 1, 1, 5], rem(i, 5)),
+            name: Enum.at([nil, "Alpha", "Beta", "Beta", "", "Gamma", "Alpha"], rem(i, 7)),
+            type: Enum.at(["ERC-20", "ERC-721"], rem(i, 2))
+          )
+        end
+
+      for token <- [Enum.at(tokens, 0), Enum.at(tokens, 5)] do
+        insert(:scam_badge_to_address, address_hash: token.contract_address_hash)
+      end
+
+      :ok
+    end
+
+    for {sort, order} <- [
+          {nil, nil},
+          {"fiat_value", "desc"},
+          {"fiat_value", "asc"},
+          {"holders_count", "desc"},
+          {"holders_count", "asc"},
+          {"circulating_market_cap", "desc"},
+          {"circulating_market_cap", "asc"}
+        ],
+        {type, tokens_count} <- [{nil, 40}, {"ERC-20", 20}] do
+      test "lists the same tokens in the same order as a single query, sort=#{sort} order=#{order} type=#{type}", %{
+        conn: conn
+      } do
+        params =
+          %{"limit" => "7", "sort" => unquote(sort), "order" => unquote(order), "type" => unquote(type)}
+          |> Map.reject(fn {_key, value} -> is_nil(value) end)
+
+        set_tokens_list_indexes_finished(false)
+        single_query_list = all_tokens_list_address_hashes(conn, params)
+
+        set_tokens_list_indexes_finished(true)
+
+        assert BackgroundMigrations.get_heavy_indexes_create_tokens_no_market_data_holder_count_name_hash_index_finished()
+
+        assert BackgroundMigrations.get_heavy_indexes_create_tokens_market_data_partial_index_finished()
+
+        assert Enum.count(single_query_list) == unquote(tokens_count)
+        assert Enum.uniq(single_query_list) == single_query_list
+        assert all_tokens_list_address_hashes(conn, params) == single_query_list
+      end
+    end
+
+    test "returns the scam tokens with their reputation when asked to show them", %{conn: conn} do
+      set_tokens_list_indexes_finished(true)
+
+      response =
+        conn |> put_req_cookie("show_scam_tokens", "true") |> get("/api/v2/tokens") |> json_response(200)
+
+      assert Enum.count(response["items"]) == 42
+      assert response["items"] |> Enum.frequencies_by(& &1["reputation"]) == %{"ok" => 40, "scam" => 2}
+    end
+
+    defp set_tokens_list_indexes_finished(finished?) do
+      BackgroundMigrations.set_heavy_indexes_create_tokens_no_market_data_holder_count_name_hash_index_finished(
+        finished?
+      )
+
+      BackgroundMigrations.set_heavy_indexes_create_tokens_market_data_partial_index_finished(finished?)
+    end
+
+    defp all_tokens_list_address_hashes(conn, params, address_hashes \\ []) do
+      response = conn |> get("/api/v2/tokens", params) |> json_response(200)
+      address_hashes = address_hashes ++ Enum.map(response["items"], & &1["address_hash"])
+
+      case response["next_page_params"] do
+        nil -> address_hashes
+        next_page_params -> all_tokens_list_address_hashes(conn, Map.merge(params, next_page_params), address_hashes)
+      end
+    end
+  end
+
   describe "/tokens/{address_hash}/instances" do
     test "get 404 on non existing address", %{conn: conn} do
       token = build(:token)
@@ -1037,7 +1755,41 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       assert response = json_response(request, 200)
 
       request_2nd_page =
-        get(conn, "/api/v2/tokens/#{token.contract_address_hash}/instances", response["next_page_params"])
+        get(
+          conn,
+          "/api/v2/tokens/#{token.contract_address_hash}/instances",
+          response["next_page_params"]
+        )
+
+      assert response_2nd_page = json_response(request_2nd_page, 200)
+
+      check_paginated_response(response, response_2nd_page, instances)
+    end
+
+    test "paginates instances with token ids close to the uint256 maximum", %{conn: conn} do
+      token = insert(:token, type: "ERC-721")
+      max_uint256 = Bitwise.bsl(1, 256) - 1
+
+      instances =
+        for offset <- 50..0//-1 do
+          insert(:token_instance,
+            token_contract_address_hash: token.contract_address_hash,
+            token_id: max_uint256 - offset
+          )
+        end
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address_hash}/instances")
+      assert response = json_response(request, 200)
+
+      assert %{"unique_token" => unique_token} = response["next_page_params"]
+      assert unique_token |> to_string() |> String.length() == 78
+
+      request_2nd_page =
+        get(
+          conn,
+          "/api/v2/tokens/#{token.contract_address_hash}/instances",
+          response["next_page_params"]
+        )
 
       assert response_2nd_page = json_response(request_2nd_page, 200)
 
@@ -1105,7 +1857,7 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
               value: Enum.random(1..2)
             )
 
-          %Instance{ti | current_token_balance: current_token_balance, owner: address}
+          %{ti | current_token_balance: current_token_balance, owner: address}
         end
 
       filter = %{"holder_address_hash" => to_string(address.hash)}
@@ -1185,6 +1937,8 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       assert data = json_response(request, 200)
       assert compare_item(instance, data)
       assert Address.checksum(instance.owner_address_hash) == data["owner"]["hash"]
+      assert data["token"]["address_hash"] == Address.checksum(token.contract_address_hash)
+      assert data["token"]["type"] == token.type
     end
 
     test "get 404 on token instance which is not presented in DB", %{conn: conn} do
@@ -1307,6 +2061,102 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       assert instance.error == "blacklist"
       assert instance.skip_metadata_url == false
     end
+
+    test "preloads ENS and metadata for owner address", %{conn: conn} do
+      owner = insert(:address)
+      token = insert(:token, type: "ERC-721")
+
+      insert(:token_instance,
+        token_id: 0,
+        token_contract_address_hash: token.contract_address_hash,
+        owner_address_hash: owner.hash,
+        skip_metadata_url: true
+      )
+
+      bypass = Bypass.open()
+
+      old_tesla_adapter = Application.get_env(:tesla, :adapter)
+      old_chain_id = Application.get_env(:block_scout_web, :chain_id)
+      old_env_bens = Application.get_env(:explorer, Explorer.MicroserviceInterfaces.BENS)
+      old_env_metadata = Application.get_env(:explorer, Explorer.MicroserviceInterfaces.Metadata)
+
+      on_exit(fn ->
+        Application.put_env(:tesla, :adapter, old_tesla_adapter)
+        Application.put_env(:block_scout_web, :chain_id, old_chain_id)
+        Application.put_env(:explorer, Explorer.MicroserviceInterfaces.BENS, old_env_bens)
+        Application.put_env(:explorer, Explorer.MicroserviceInterfaces.Metadata, old_env_metadata)
+        Bypass.down(bypass)
+      end)
+
+      Application.put_env(:tesla, :adapter, Tesla.Adapter.Mint)
+
+      chain_id = 1
+      Application.put_env(:block_scout_web, :chain_id, chain_id)
+
+      Application.put_env(:explorer, Explorer.MicroserviceInterfaces.BENS,
+        service_url: "http://localhost:#{bypass.port}",
+        enabled: true
+      )
+
+      Application.put_env(:explorer, Explorer.MicroserviceInterfaces.Metadata,
+        service_url: "http://localhost:#{bypass.port}",
+        enabled: true
+      )
+
+      owner_hash_string = Address.checksum(owner.hash)
+
+      Bypass.expect_once(
+        bypass,
+        "POST",
+        "api/v1/#{chain_id}/addresses:batch_resolve_names",
+        fn conn ->
+          Plug.Conn.resp(
+            conn,
+            200,
+            Utils.JSON.encode!(%{"names" => %{owner_hash_string => "owner.eth"}})
+          )
+        end
+      )
+
+      Bypass.expect_once(bypass, "GET", "api/v1/metadata", fn conn ->
+        Plug.Conn.resp(
+          conn,
+          200,
+          Utils.JSON.encode!(%{
+            "addresses" => %{
+              owner_hash_string => %{
+                "tags" => [
+                  %{
+                    "name" => "Known Address",
+                    "ordinal" => 0,
+                    "slug" => "known-address",
+                    "tagType" => "generic",
+                    "meta" => "{}"
+                  }
+                ]
+              }
+            }
+          })
+        )
+      end)
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/0")
+
+      assert data = json_response(request, 200)
+      assert data["owner"]["ens_domain_name"] == "owner.eth"
+
+      assert data["owner"]["metadata"] == %{
+               "tags" => [
+                 %{
+                   "name" => "Known Address",
+                   "ordinal" => 0,
+                   "slug" => "known-address",
+                   "tagType" => "generic",
+                   "meta" => %{}
+                 }
+               ]
+             }
+    end
   end
 
   describe "/tokens/{address_hash}/instances/{token_id}/transfers" do
@@ -1346,7 +2196,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         |> insert(input: "0xabcd010203040506")
         |> with_block()
 
-      insert(:token_instance, token_id: id, token_contract_address_hash: token.contract_address_hash)
+      insert(:token_instance,
+        token_id: id,
+        token_contract_address_hash: token.contract_address_hash
+      )
 
       insert_list(100, :token_transfer,
         token_contract_address: token.contract_address,
@@ -1380,7 +2233,9 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
           )
         end
 
-      request = get(conn, "/api/v2/tokens/#{token.contract_address_hash}/instances/#{id}/transfers")
+      request =
+        get(conn, "/api/v2/tokens/#{token.contract_address_hash}/instances/#{id}/transfers")
+
       assert response = json_response(request, 200)
 
       request_2nd_page =
@@ -1408,7 +2263,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         |> insert(input: "0xabcd010203040506")
         |> with_block()
 
-      insert(:token_instance, token_id: id, token_contract_address_hash: token.contract_address_hash)
+      insert(:token_instance,
+        token_id: id,
+        token_contract_address_hash: token.contract_address_hash
+      )
 
       insert_list(100, :token_transfer,
         token_contract_address: token.contract_address,
@@ -1442,7 +2300,9 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
           )
         end
 
-      request = get(conn, "/api/v2/tokens/#{token.contract_address_hash}/instances/#{id}/transfers")
+      request =
+        get(conn, "/api/v2/tokens/#{token.contract_address_hash}/instances/#{id}/transfers")
+
       assert response = json_response(request, 200)
 
       request_2nd_page =
@@ -1459,7 +2319,11 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
     test "check that pagination works for 721 tokens", %{conn: conn} do
       token = insert(:token, type: "ERC-721")
       id = 0
-      insert(:token_instance, token_id: id, token_contract_address_hash: token.contract_address_hash)
+
+      insert(:token_instance,
+        token_id: id,
+        token_contract_address_hash: token.contract_address_hash
+      )
 
       token_transfers =
         for _i <- 0..50 do
@@ -1475,7 +2339,9 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
           )
         end
 
-      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/#{id}/transfers")
+      request =
+        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/#{id}/transfers")
+
       assert response = json_response(request, 200)
 
       request_2nd_page =
@@ -1495,7 +2361,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
       id = 0
 
-      insert(:token_instance, token_id: id, token_contract_address_hash: token.contract_address_hash)
+      insert(:token_instance,
+        token_id: id,
+        token_contract_address_hash: token.contract_address_hash
+      )
 
       transaction = insert(:transaction, input: "0xabcd010203040506") |> with_block()
 
@@ -1510,9 +2379,11 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
           amounts: Enum.map(0..50, fn x -> x end)
         )
 
-      token_transfer = %TokenTransfer{tt | token_ids: [id], amount: Decimal.new(1275)}
+      token_transfer = %{tt | token_ids: [id], amount: Decimal.new(1275)}
 
-      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/#{id}/transfers")
+      request =
+        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/#{id}/transfers")
+
       assert %{"next_page_params" => nil, "items" => [item]} = json_response(request, 200)
       compare_item(token_transfer, item)
     end
@@ -1523,7 +2394,11 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
       id = 0
       amount = 101
-      insert(:token_instance, token_id: id, token_contract_address_hash: token.contract_address_hash)
+
+      insert(:token_instance,
+        token_id: id,
+        token_contract_address_hash: token.contract_address_hash
+      )
 
       transaction = insert(:transaction, input: "0xabcd010203040506") |> with_block()
 
@@ -1542,10 +2417,12 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
       token_transfers =
         for i <- tt do
-          %TokenTransfer{i | token_ids: [id], amount: amount + 1}
+          %{i | token_ids: [id], amount: amount + 1}
         end
 
-      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/#{id}/transfers")
+      request =
+        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/#{id}/transfers")
+
       assert response = json_response(request, 200)
 
       request_2nd_page =
@@ -1604,7 +2481,11 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       token = insert(:token, type: "ERC-1155")
 
       id = :rand.uniform(1_000_000)
-      insert(:token_instance, token_id: id - 1, token_contract_address_hash: token.contract_address_hash)
+
+      insert(:token_instance,
+        token_id: id - 1,
+        token_contract_address_hash: token.contract_address_hash
+      )
 
       insert(
         :address_current_token_balance,
@@ -1613,7 +2494,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         token_id: id - 1
       )
 
-      insert(:token_instance, token_id: id, token_contract_address_hash: token.contract_address_hash)
+      insert(:token_instance,
+        token_id: id,
+        token_contract_address_hash: token.contract_address_hash
+      )
 
       token_balances =
         for i <- 0..50 do
@@ -1629,7 +2513,11 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       assert response = json_response(request, 200)
 
       request_2nd_page =
-        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/#{id}/holders", response["next_page_params"])
+        get(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{id}/holders",
+          response["next_page_params"]
+        )
 
       assert response_2nd_page = json_response(request_2nd_page, 200)
 
@@ -1641,7 +2529,8 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
     test "get 404 on non existing address", %{conn: conn} do
       token = build(:token)
 
-      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/12/transfers-count")
+      request =
+        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/12/transfers-count")
 
       assert %{"message" => "Not found"} = json_response(request, 404)
     end
@@ -1663,9 +2552,13 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
     test "receive 0 count", %{conn: conn} do
       token = insert(:token, type: "ERC-721")
 
-      insert(:token_instance, token_id: 0, token_contract_address_hash: token.contract_address_hash)
+      insert(:token_instance,
+        token_id: 0,
+        token_contract_address_hash: token.contract_address_hash
+      )
 
-      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/0/transfers-count")
+      request =
+        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/0/transfers-count")
 
       assert %{"transfers_count" => 0} = json_response(request, 200)
     end
@@ -1682,7 +2575,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         |> insert()
         |> with_block()
 
-      insert(:token_instance, token_id: 0, token_contract_address_hash: token.contract_address_hash)
+      insert(:token_instance,
+        token_id: 0,
+        token_contract_address_hash: token.contract_address_hash
+      )
 
       count = :rand.uniform(1000)
 
@@ -1693,7 +2589,8 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         token_type: "ERC-721"
       )
 
-      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/0/transfers-count")
+      request =
+        get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/0/transfers-count")
 
       assert %{"transfers_count" => ^count} = json_response(request, 200)
     end
@@ -1718,7 +2615,8 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         is_disabled: false
       )
 
-      mocked_json_rpc_named_arguments = Keyword.put(json_rpc_named_arguments, :transport, EthereumJSONRPC.Mox)
+      mocked_json_rpc_named_arguments =
+        Keyword.put(json_rpc_named_arguments, :transport, EthereumJSONRPC.Mox)
 
       start_supervised!({Task.Supervisor, name: Indexer.TaskSupervisor})
 
@@ -1732,7 +2630,11 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       Subscriber.to(:fetched_token_instance_metadata, :on_demand)
       Subscriber.to(:not_fetched_token_instance_metadata, :on_demand)
 
-      Application.put_env(:block_scout_web, :api_rate_limit, Keyword.put(original_api_rate_limit, :disabled, false))
+      Application.put_env(
+        :block_scout_web,
+        :api_rate_limit,
+        Keyword.put(original_api_rate_limit, :disabled, false)
+      )
 
       config = %{
         static_match: %{},
@@ -1787,7 +2689,11 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         |> subscribe_and_join(topic)
 
       request =
-        patch(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{})
+        patch(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{}
+        )
 
       assert %{"message" => "OK"} = json_response(request, 200)
 
@@ -1808,7 +2714,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
                      :timer.seconds(1)
 
       token_instance_from_db =
-        Repo.get_by(Instance, token_id: token_id, token_contract_address_hash: token.contract_address_hash)
+        Repo.get_by(Instance,
+          token_id: token_id,
+          token_contract_address_hash: token.contract_address_hash
+        )
 
       assert(token_instance_from_db)
       assert token_instance_from_db.metadata == metadata
@@ -1824,7 +2733,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       request =
         Phoenix.ConnTest.build_conn()
         |> put_req_header("user-agent", "test-agent")
-        |> patch("/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{})
+        |> patch(
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{}
+        )
 
       assert json_response(request, 429)
 
@@ -1832,7 +2744,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         Phoenix.ConnTest.build_conn()
         |> put_req_header("user-agent", "test-agent")
         |> put_req_header("recaptcha-v2-response", "123")
-        |> patch("/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{})
+        |> patch(
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{}
+        )
 
       assert %{"message" => "OK"} = json_response(request, 200)
 
@@ -1853,7 +2768,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
                      :timer.seconds(1)
 
       token_instance_from_db =
-        Repo.get_by(Instance, token_id: token_id, token_contract_address_hash: token.contract_address_hash)
+        Repo.get_by(Instance,
+          token_id: token_id,
+          token_contract_address_hash: token.contract_address_hash
+        )
 
       assert(token_instance_from_db)
       assert token_instance_from_db.metadata == metadata
@@ -1866,10 +2784,17 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       token = insert(:token, type: "ERC-721")
       token_id = 0
 
-      insert(:token_instance, token_id: token_id, token_contract_address_hash: token.contract_address_hash)
+      insert(:token_instance,
+        token_id: token_id,
+        token_contract_address_hash: token.contract_address_hash
+      )
 
       request =
-        patch(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/1/refetch-metadata", %{})
+        patch(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/1/refetch-metadata",
+          %{}
+        )
 
       assert %{"message" => "Not found"} = json_response(request, 404)
     end
@@ -1902,7 +2827,11 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         |> subscribe_and_join(topic)
 
       request =
-        patch(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{})
+        patch(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{}
+        )
 
       assert %{"message" => "OK"} = json_response(request, 200)
 
@@ -1923,15 +2852,19 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
                      :timer.seconds(1)
 
       token_instance_from_db =
-        Repo.get_by(Instance, token_id: token_id, token_contract_address_hash: token.contract_address_hash)
+        Repo.get_by(Instance,
+          token_id: token_id,
+          token_contract_address_hash: token.contract_address_hash
+        )
 
       assert(token_instance_from_db)
       assert token_instance_from_db.metadata == metadata
     end
 
-    test "emit not_fetched_token_instance_metadata event when fetching token instance metadata fails", %{
-      conn: conn
-    } do
+    test "emit not_fetched_token_instance_metadata event when fetching token instance metadata fails",
+         %{
+           conn: conn
+         } do
       token = insert(:token, type: "ERC-721")
       token_id = 1
 
@@ -1965,9 +2898,13 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         |> subscribe_and_join(topic)
 
       request =
-        patch(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{
-          "recaptcha_response" => "123"
-        })
+        patch(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{
+            "recaptcha_response" => "123"
+          }
+        )
 
       assert %{"message" => "OK"} = json_response(request, 200)
 
@@ -1988,7 +2925,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
                      :timer.seconds(1)
 
       token_instance_from_db =
-        Repo.get_by(Instance, token_id: token_id, token_contract_address_hash: token.contract_address_hash)
+        Repo.get_by(Instance,
+          token_id: token_id,
+          token_contract_address_hash: token.contract_address_hash
+        )
 
       assert(token_instance_from_db)
       assert is_nil(token_instance_from_db.metadata)
@@ -2038,7 +2978,11 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         |> subscribe_and_join(topic)
 
       request =
-        patch(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{})
+        patch(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata?scoped_recaptcha_bypass_token=#{scoped_bypass_token}",
+          %{}
+        )
 
       assert %{"message" => "OK"} = json_response(request, 200)
 
@@ -2059,7 +3003,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
                      :timer.seconds(1)
 
       token_instance_from_db =
-        Repo.get_by(Instance, token_id: token_id, token_contract_address_hash: token.contract_address_hash)
+        Repo.get_by(Instance,
+          token_id: token_id,
+          token_contract_address_hash: token.contract_address_hash
+        )
 
       assert(token_instance_from_db)
       assert token_instance_from_db.metadata == metadata
@@ -2067,7 +3014,60 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       request =
         Phoenix.ConnTest.build_conn()
         |> put_req_header("user-agent", "test-agent")
-        |> patch("/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{})
+        |> patch(
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{}
+        )
+
+      assert json_response(request, 429)
+
+      TestHelper.fetch_token_uri_mock(url, token_contract_address_hash_string)
+
+      token_instance_success_metadata_expectation(url, metadata)
+
+      request =
+        Phoenix.ConnTest.build_conn()
+        |> put_req_header("user-agent", "test-agent")
+        |> patch(
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata?scoped_recaptcha_bypass_token=#{scoped_bypass_token}",
+          %{}
+        )
+
+      assert %{"message" => "OK"} = json_response(request, 200)
+
+      :timer.sleep(100)
+
+      assert_receive(
+        {:chain_event, :fetched_token_instance_metadata, :on_demand,
+         [^token_contract_address_hash_string, ^token_id, ^metadata]}
+      )
+
+      token_id_string = to_string(token_id)
+
+      assert_receive %Phoenix.Socket.Message{
+                       payload: %{token_id: ^token_id_string, fetched_metadata: ^metadata},
+                       event: "fetched_token_instance_metadata",
+                       topic: ^topic
+                     },
+                     :timer.seconds(1)
+
+      token_instance_from_db =
+        Repo.get_by(Instance,
+          token_id: token_id,
+          token_contract_address_hash: token.contract_address_hash
+        )
+
+      assert(token_instance_from_db)
+      assert token_instance_from_db.metadata == metadata
+
+      # Verify header-based scoped bypass token also works (prevent regression)
+      request =
+        Phoenix.ConnTest.build_conn()
+        |> put_req_header("user-agent", "test-agent")
+        |> patch(
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{}
+        )
 
       assert json_response(request, 429)
 
@@ -2079,7 +3079,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         Phoenix.ConnTest.build_conn()
         |> put_req_header("user-agent", "test-agent")
         |> put_req_header("scoped-recaptcha-bypass-token", scoped_bypass_token)
-        |> patch("/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{})
+        |> patch(
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{}
+        )
 
       assert %{"message" => "OK"} = json_response(request, 200)
 
@@ -2090,20 +3093,12 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
          [^token_contract_address_hash_string, ^token_id, ^metadata]}
       )
 
-      token_id_string = to_string(token_id)
-
       assert_receive %Phoenix.Socket.Message{
                        payload: %{token_id: ^token_id_string, fetched_metadata: ^metadata},
                        event: "fetched_token_instance_metadata",
                        topic: ^topic
                      },
                      :timer.seconds(1)
-
-      token_instance_from_db =
-        Repo.get_by(Instance, token_id: token_id, token_contract_address_hash: token.contract_address_hash)
-
-      assert(token_instance_from_db)
-      assert token_instance_from_db.metadata == metadata
     end
 
     test "falls back to normal reCAPTCHA when incorrect scoped bypass api key is supplied", %{
@@ -2144,7 +3139,11 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       token_instance_success_metadata_expectation(url, %{})
 
       request =
-        patch(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{})
+        patch(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{}
+        )
 
       assert %{"message" => "OK"} = json_response(request, 200)
       :timer.sleep(100)
@@ -2154,9 +3153,14 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         Phoenix.ConnTest.build_conn()
         |> put_req_header("user-agent", "test-agent")
         |> put_req_header("scoped-recaptcha-bypass-token", "wrong_scoped_token")
-        |> patch("/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{})
+        |> patch(
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{}
+        )
 
-      assert %{"message" => "Too many requests. Increase limits now at https://dev.blockscout.com"} =
+      assert %{
+               "message" => "Too many requests. Increase limits now at https://dev.blockscout.com"
+             } =
                json_response(request, 429)
 
       :timer.sleep(100)
@@ -2183,7 +3187,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         Phoenix.ConnTest.build_conn()
         |> put_req_header("user-agent", "test-agent")
         |> put_req_header("recaptcha-v2-response", "correct_recaptcha_token")
-        |> patch("/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{})
+        |> patch(
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{}
+        )
 
       assert %{"message" => "OK"} = json_response(request, 200)
 
@@ -2195,7 +3202,10 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       )
 
       token_instance_from_db =
-        Repo.get_by(Instance, token_id: token_id, token_contract_address_hash: token.contract_address_hash)
+        Repo.get_by(Instance,
+          token_id: token_id,
+          token_contract_address_hash: token.contract_address_hash
+        )
 
       assert(token_instance_from_db)
       assert token_instance_from_db.metadata == metadata
@@ -2238,7 +3248,11 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       token_instance_success_metadata_expectation(url, %{})
 
       request =
-        patch(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{})
+        patch(
+          conn,
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{}
+        )
 
       assert %{"message" => "OK"} = json_response(request, 200)
 
@@ -2249,18 +3263,28 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         Phoenix.ConnTest.build_conn()
         |> put_req_header("user-agent", "test-agent")
         |> put_req_header("scoped-recaptcha-bypass-token", "some_token_that_does_not_exist")
-        |> patch("/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{})
+        |> patch(
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{}
+        )
 
-      assert %{"message" => "Too many requests. Increase limits now at https://dev.blockscout.com"} =
+      assert %{
+               "message" => "Too many requests. Increase limits now at https://dev.blockscout.com"
+             } =
                json_response(request, 429)
 
       request =
         Phoenix.ConnTest.build_conn()
         |> put_req_header("user-agent", "test-agent")
         |> put_req_header("scoped-recaptcha-bypass-token", "")
-        |> patch("/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{})
+        |> patch(
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{}
+        )
 
-      assert %{"message" => "Too many requests. Increase limits now at https://dev.blockscout.com"} =
+      assert %{
+               "message" => "Too many requests. Increase limits now at https://dev.blockscout.com"
+             } =
                json_response(request, 429)
 
       :timer.sleep(100)
@@ -2279,14 +3303,20 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         Phoenix.ConnTest.build_conn()
         |> put_req_header("user-agent", "test-agent")
         |> put_req_header("recaptcha-v2-response", "correct_recaptcha_token")
-        |> patch("/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata", %{})
+        |> patch(
+          "/api/v2/tokens/#{token.contract_address.hash}/instances/#{token_id}/refetch-metadata",
+          %{}
+        )
 
       assert %{"message" => "OK"} = json_response(request, 200)
 
       :timer.sleep(100)
 
       token_instance_from_db =
-        Repo.get_by(Instance, token_id: token_id, token_contract_address_hash: token.contract_address.hash)
+        Repo.get_by(Instance,
+          token_id: token_id,
+          token_contract_address_hash: token.contract_address.hash
+        )
 
       assert(token_instance_from_db)
       assert token_instance_from_db.metadata == metadata
@@ -2300,7 +3330,9 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
     setup %{json_rpc_named_arguments: json_rpc_named_arguments} do
       Application.put_env(:block_scout_web, :sensitive_endpoints_api_key, "abc")
-      mocked_json_rpc_named_arguments = Keyword.put(json_rpc_named_arguments, :transport, EthereumJSONRPC.Mox)
+
+      mocked_json_rpc_named_arguments =
+        Keyword.put(json_rpc_named_arguments, :transport, EthereumJSONRPC.Mox)
 
       start_supervised!({Task.Supervisor, name: Indexer.TaskSupervisor})
 
@@ -2339,7 +3371,8 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
       :timer.sleep(100)
 
-      token_instances_from_db = Repo.all(Instance, token_contract_address_hash: token.contract_address_hash)
+      token_instances_from_db =
+        Repo.all(Instance, token_contract_address_hash: token.contract_address_hash)
 
       assert(token_instances_from_db)
 
@@ -2356,6 +3389,32 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         patch(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/refetch-metadata")
 
       assert %{"message" => "Wrong API key"} = json_response(request, 401)
+    end
+  end
+
+  # The checksum casing of the dead address depends on the chain type (RSKIP-60
+  # mixes the chain id in on Rootstock)
+  defp dead_address_checksum do
+    Address.checksum("0x000000000000000000000000000000000000dEaD")
+  end
+
+  defp insert_burn_address_balances(token, balances) do
+    hashes = [
+      zero: "0x0000000000000000000000000000000000000000",
+      dead: "0x000000000000000000000000000000000000dEaD"
+    ]
+
+    for {key, {value, block_number}} <- balances do
+      address = insert(:address, hash: hashes[key])
+
+      insert(:address_current_token_balance,
+        address: address,
+        token_contract_address_hash: token.contract_address_hash,
+        token_type: token.type,
+        value: value,
+        value_fetched_at: if(is_nil(value), do: nil, else: DateTime.utc_now()),
+        block_number: block_number
+      )
     end
   end
 
@@ -2377,7 +3436,8 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
     assert token.type == json["type"]
 
     assert (is_nil(token.holder_count) and is_nil(json["holders_count"])) or
-             (to_string(token.holder_count) == json["holders_count"] and !is_nil(token.holder_count))
+             (to_string(token.holder_count) == json["holders_count"] and
+                !is_nil(token.holder_count))
 
     assert to_string(token.total_supply) == json["total_supply"]
     assert Map.has_key?(json, "exchange_rate")
@@ -2391,7 +3451,12 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
     assert json["method"] != nil
     assert to_string(token_transfer.block_hash) == json["block_hash"]
     assert token_transfer.log_index == json["log_index"]
-    assert check_total(Repo.preload(token_transfer, [{:token, :contract_address}]).token, json["total"], token_transfer)
+
+    assert check_total(
+             Repo.preload(token_transfer, [{:token, :contract_address}]).token,
+             json["total"],
+             token_transfer
+           )
   end
 
   def compare_item(%CurrentTokenBalance{} = ctb, json) do
@@ -2399,16 +3464,21 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
     compare_item(Repo.preload(ctb, [{:token, :contract_address}]).token, json["token"])
   end
 
+  def compare_item(%UIMultiplierChange{} = change, json) do
+    assert change.block_number == json["block_number"]
+    assert change.log_index == json["log_index"]
+    assert to_string(change.block_hash) == json["block_hash"]
+    assert to_string(change.old_multiplier) == json["old_multiplier"]
+    assert to_string(change.new_multiplier) == json["new_multiplier"]
+  end
+
   def compare_item(%Instance{token: %Token{} = token} = instance, json) do
-    token_type = token.type
     value = to_string(value(token.type, instance))
     id = to_string(instance.token_id)
     metadata = instance.metadata
-    token_address_hash = Address.checksum(token.contract_address_hash)
     app_url = instance.metadata["external_url"]
     animation_url = instance.metadata["animation_url"]
     image_url = instance.metadata["image_url"]
-    token_name = token.name
     owner_address_hash = Address.checksum(instance.owner.hash)
     is_contract = !is_nil(instance.owner.contract_code)
     is_unique = value == "1"
@@ -2416,7 +3486,6 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
     assert %{
              "id" => ^id,
              "metadata" => ^metadata,
-             "token" => %{"address_hash" => ^token_address_hash, "name" => ^token_name, "type" => ^token_type},
              "external_app_url" => ^app_url,
              "animation_url" => ^animation_url,
              "image_url" => ^image_url,
@@ -2433,16 +3502,16 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
   def compare_item(%Instance{} = instance, json) do
     assert to_string(instance.token_id) == json["id"]
-    assert Jason.decode!(Jason.encode!(instance.metadata)) == json["metadata"]
+    assert Utils.JSON.decode!(Utils.JSON.encode!(instance.metadata)) == json["metadata"]
     assert json["is_unique"]
-    compare_item(Repo.preload(instance, [{:token, :contract_address}]).token, json["token"])
   end
 
   defp value("ERC-721", _), do: 1
   defp value(_, nft), do: nft.current_token_balance.value
 
   # with the current implementation no transfers should come with list in totals
-  def check_total(%Token{type: nft}, json, _token_transfer) when nft in ["ERC-721", "ERC-1155"] and is_list(json) do
+  def check_total(%Token{type: nft}, json, _token_transfer)
+      when nft in ["ERC-721", "ERC-1155"] and is_list(json) do
     false
   end
 
@@ -2493,7 +3562,9 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
 
         # Update token to set bridged flag directly in the database
         Explorer.Repo.update_all(
-          from(t in Explorer.Chain.Token, where: t.contract_address_hash == ^token.contract_address_hash),
+          from(t in Explorer.Chain.Token,
+            where: t.contract_address_hash == ^token.contract_address_hash
+          ),
           set: [bridged: true]
         )
 
@@ -2527,7 +3598,9 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         token1 = insert(:token, %{total_supply: 1000, name: "TestToken", symbol: "TEST"})
 
         Explorer.Repo.update_all(
-          from(t in Explorer.Chain.Token, where: t.contract_address_hash == ^token1.contract_address_hash),
+          from(t in Explorer.Chain.Token,
+            where: t.contract_address_hash == ^token1.contract_address_hash
+          ),
           set: [bridged: true]
         )
 
@@ -2543,7 +3616,9 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         token2 = insert(:token, %{total_supply: 2000, name: "OtherToken", symbol: "OTHER"})
 
         Explorer.Repo.update_all(
-          from(t in Explorer.Chain.Token, where: t.contract_address_hash == ^token2.contract_address_hash),
+          from(t in Explorer.Chain.Token,
+            where: t.contract_address_hash == ^token2.contract_address_hash
+          ),
           set: [bridged: true]
         )
 
@@ -2572,7 +3647,9 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         token1 = insert(:token, %{total_supply: 1000})
 
         Explorer.Repo.update_all(
-          from(t in Explorer.Chain.Token, where: t.contract_address_hash == ^token1.contract_address_hash),
+          from(t in Explorer.Chain.Token,
+            where: t.contract_address_hash == ^token1.contract_address_hash
+          ),
           set: [bridged: true]
         )
 
@@ -2587,7 +3664,9 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         token2 = insert(:token, %{total_supply: 2000})
 
         Explorer.Repo.update_all(
-          from(t in Explorer.Chain.Token, where: t.contract_address_hash == ^token2.contract_address_hash),
+          from(t in Explorer.Chain.Token,
+            where: t.contract_address_hash == ^token2.contract_address_hash
+          ),
           set: [bridged: true]
         )
 
@@ -2617,7 +3696,9 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
             token = insert(:token, %{total_supply: 1000 * i, name: "Token#{i}", symbol: "T#{i}"})
 
             Explorer.Repo.update_all(
-              from(t in Explorer.Chain.Token, where: t.contract_address_hash == ^token.contract_address_hash),
+              from(t in Explorer.Chain.Token,
+                where: t.contract_address_hash == ^token.contract_address_hash
+              ),
               set: [bridged: true]
             )
 
@@ -2661,12 +3742,17 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         assert "sort" in parameter_names
         assert "order" in parameter_names
 
-        high_fiat_token = insert(:token, %{total_supply: 20_000, name: "BridgeTokenHigh", fiat_value: 200})
-        low_fiat_token = insert(:token, %{total_supply: 10_000, name: "BridgeTokenLow", fiat_value: 100})
+        high_fiat_token =
+          insert(:token, %{total_supply: 20_000, name: "BridgeTokenHigh", fiat_value: 200})
+
+        low_fiat_token =
+          insert(:token, %{total_supply: 10_000, name: "BridgeTokenLow", fiat_value: 100})
 
         for token <- [high_fiat_token, low_fiat_token] do
           Explorer.Repo.update_all(
-            from(t in Explorer.Chain.Token, where: t.contract_address_hash == ^token.contract_address_hash),
+            from(t in Explorer.Chain.Token,
+              where: t.contract_address_hash == ^token.contract_address_hash
+            ),
             set: [bridged: true]
           )
 
@@ -2694,7 +3780,9 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         assert length(desc_items) == 2
 
         assert asc_first["address_hash"] == Address.checksum(low_fiat_token.contract_address_hash)
-        assert desc_first["address_hash"] == Address.checksum(high_fiat_token.contract_address_hash)
+
+        assert desc_first["address_hash"] ==
+                 Address.checksum(high_fiat_token.contract_address_hash)
       end
     end
   end
@@ -2706,7 +3794,7 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
         {:ok,
          %Tesla.Env{
            status: 200,
-           body: Jason.encode!(metadata)
+           body: Utils.JSON.encode!(metadata)
          }}
       end
     )
@@ -2720,12 +3808,194 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
          %Tesla.Env{
            status: 200,
            body:
-             Jason.encode!(%{
+             Utils.JSON.encode!(%{
                "success" => true,
                "hostname" => Application.get_env(:block_scout_web, BlockScoutWeb.Endpoint)[:url][:host]
              })
          }}
       end
     )
+  end
+
+  describe "POST /tokens/batch" do
+    test "get token info for a batch of addresses", %{conn: conn} do
+      token1 = insert(:token)
+      token2 = insert(:token)
+
+      request =
+        conn
+        |> put_req_header("content-type", "application/json")
+        |> post("/api/v2/tokens/batch", %{
+          "address_hashes" => [
+            to_string(token1.contract_address.hash),
+            to_string(token2.contract_address.hash)
+          ]
+        })
+
+      assert response = json_response(request, 200)
+      assert is_list(response)
+      assert length(response) == 2
+
+      hashes = Enum.map(response, & &1["address_hash"])
+      assert Address.checksum(token1.contract_address.hash) in hashes
+      assert Address.checksum(token2.contract_address.hash) in hashes
+
+      Enum.each(response, fn item ->
+        token =
+          if item["address_hash"] == Address.checksum(token1.contract_address.hash),
+            do: token1,
+            else: token2
+
+        compare_item(token, item)
+      end)
+    end
+
+    test "returns empty list for non-existing tokens", %{conn: conn} do
+      address = build(:address)
+
+      request =
+        conn
+        |> put_req_header("content-type", "application/json")
+        |> post("/api/v2/tokens/batch", %{
+          "address_hashes" => [to_string(address.hash)]
+        })
+
+      assert json_response(request, 200) == []
+    end
+
+    test "rejects invalid address hashes", %{conn: conn} do
+      token = insert(:token)
+
+      request =
+        conn
+        |> put_req_header("content-type", "application/json")
+        |> post("/api/v2/tokens/batch", %{
+          "address_hashes" => [
+            to_string(token.contract_address.hash),
+            "0xinvalid",
+            "not_a_hash"
+          ]
+        })
+
+      assert %{"errors" => [_ | _]} = Phoenix.ConnTest.json_response(request, 422)
+    end
+
+    test "returns empty list for empty input", %{conn: conn} do
+      request =
+        conn
+        |> put_req_header("content-type", "application/json")
+        |> post("/api/v2/tokens/batch", %{"address_hashes" => []})
+
+      assert json_response(request, 200) == []
+    end
+
+    test "deduplicates address hashes", %{conn: conn} do
+      token = insert(:token)
+      hash = to_string(token.contract_address.hash)
+
+      request =
+        conn
+        |> put_req_header("content-type", "application/json")
+        |> post("/api/v2/tokens/batch", %{
+          "address_hashes" => [hash, hash, hash]
+        })
+
+      assert response = json_response(request, 200)
+      assert length(response) == 1
+      compare_item(token, List.first(response))
+    end
+
+    test "rejects batch exceeding max size", %{conn: conn} do
+      hashes = for i <- 1..51, do: "0x" <> String.pad_leading(Integer.to_string(i), 40, "0")
+
+      request =
+        conn
+        |> put_req_header("content-type", "application/json")
+        |> post("/api/v2/tokens/batch", %{"address_hashes" => hashes})
+
+      assert %{"errors" => [%{"detail" => detail}]} = Phoenix.ConnTest.json_response(request, 422)
+      assert detail =~ "maxItems"
+    end
+  end
+
+  describe "/tokens/{address_hash}/instances/{token_id}/media-type" do
+    test "get 404 on non existing address", %{conn: conn} do
+      token = build(:token)
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address.hash}/instances/0/media-type")
+
+      assert %{"message" => "Not found"} = json_response(request, 404)
+    end
+
+    test "get 422 on invalid address", %{conn: conn} do
+      request = get(conn, "/api/v2/tokens/0x/instances/0/media-type")
+
+      assert %{"errors" => _} = json_response(request, 422)
+    end
+
+    test "returns already fetched media types without re-fetching", %{conn: conn} do
+      token = insert(:token, type: "ERC-721")
+
+      insert(:token_instance,
+        token_contract_address_hash: token.contract_address_hash,
+        token_id: 1,
+        metadata: %{"image" => "https://example.com/img.png"},
+        image_type: "image/png",
+        animation_type: ""
+      )
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address_hash}/instances/1/media-type")
+      response = json_response(request, 200)
+
+      assert response["image_media_type"] == "image"
+      assert response["animation_media_type"] == nil
+    end
+
+    test "returns 422 when metadata is nil", %{conn: conn} do
+      token = insert(:token, type: "ERC-721")
+
+      insert(:token_instance,
+        token_contract_address_hash: token.contract_address_hash,
+        token_id: 1,
+        metadata: nil,
+        image_type: nil,
+        animation_type: nil
+      )
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address_hash}/instances/1/media-type")
+
+      assert %{"message" => "Metadata is not fetched yet"} =
+               Phoenix.ConnTest.json_response(request, 422)
+    end
+
+    test "fetches and returns media types for instance with metadata", %{conn: conn} do
+      token = insert(:token, type: "ERC-721")
+
+      insert(:token_instance,
+        token_contract_address_hash: token.contract_address_hash,
+        token_id: 1,
+        metadata: %{
+          "image_url" => "https://example.com/image.png",
+          "animation_url" => "https://example.com/anim.mp4"
+        },
+        image_type: nil,
+        animation_type: nil
+      )
+
+      request = get(conn, "/api/v2/tokens/#{token.contract_address_hash}/instances/1/media-type")
+      response = json_response(request, 200)
+
+      assert response["image_media_type"] == "image"
+      assert response["animation_media_type"] == "video"
+    end
+
+    test "get 404 for non-existing instance", %{conn: conn} do
+      token = insert(:token, type: "ERC-721")
+
+      request =
+        get(conn, "/api/v2/tokens/#{token.contract_address_hash}/instances/999/media-type")
+
+      assert %{"message" => "Not found"} = json_response(request, 404)
+    end
   end
 end

@@ -1,7 +1,7 @@
 version: '3.9'
 
 # Frontend do blockscout/frontend (https://github.com/blockscout/frontend)
-# compilado a partir do código-fonte da tag v2.11.4 — mas FORA do servidor do
+# compilado a partir do código-fonte da tag v2.14.0 — mas FORA do servidor do
 # Coolify, publicado em ghcr.io/geneticsayus/blockscout-frontend e só baixado aqui.
 #
 # Por que não compilar no servidor: o `next build` do frontend (com
@@ -10,7 +10,7 @@ version: '3.9'
 # 2026-12-16 isso derrubou dois deploys seguidos e, no segundo, travou o
 # servidor inteiro (Coolify e as outras apps de produção fora do ar por ~15
 # min) até o kernel matar o build. A imagem oficial ghcr.io/blockscout/frontend
-# não publica as tags v2.11.x (só `latest`), daí a imagem própria.
+# não publica as tags versionadas (só `latest`), daí a imagem própria.
 #
 # Para gerar uma versão nova (numa máquina com RAM sobrando; o servidor é
 # x86_64, então --platform linux/amd64 mesmo num Mac arm64):
@@ -22,7 +22,7 @@ version: '3.9'
 # e trocar a tag abaixo. Os build args são cosméticos (rodapé da UI e relatos
 # de erro), replicados do .github/workflows/publish-image.yml do frontend.
 #
-# Mesmo fora do servidor o build é pesado: a v2.11.4 foi gerada num clone local
+# Mesmo fora do servidor o build é pesado: v2.11.4 e v2.14.0 foram geradas num clone local
 # da tag com `cpus: 2` acrescentado em `experimental` no next.config.js (por
 # padrão o Next abre um worker por CPU em "Collecting page data", e com 11 a
 # memória estourou) e com o Docker Desktop em 15 GB de RAM. Nesse caso, use o
@@ -34,7 +34,7 @@ version: '3.9'
 # a mesma imagem serve qualquer ambiente.
 services:
   frontend:
-    image: ghcr.io/geneticsayus/blockscout-frontend:v2.11.4
+    image: ghcr.io/geneticsayus/blockscout-frontend:v2.14.0
     pull_policy: always
     restart: always
     container_name: 'frontend'

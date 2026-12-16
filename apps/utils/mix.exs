@@ -5,11 +5,12 @@ defmodule Utils.MixProject do
   def project do
     [
       app: :utils,
-      version: "11.3.1",
+      version: "12.2.0",
       build_path: "../../_build",
       # config_path: "../../config/config.exs",
       deps_path: "../../deps",
       lockfile: "../../mix.lock",
+      package: package(),
       elixir: "~> 1.19",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
@@ -31,13 +32,24 @@ defmodule Utils.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
+      {:bypass, "~> 2.1", only: :test},
       {:credo, "~> 1.5", only: [:test, :dev], runtime: false},
-      {:httpoison, "~> 2.0"},
+      {:dns, "~> 2.4"},
+      {:httpoison, "~> 3.0"},
+      {:inet_cidr, "~> 1.0"},
       {:mime, "~> 2.0"},
-      {:tesla, "~> 1.21.0"}
+      {:tesla, "~> 1.23.0"}
     ]
   end
 
   defp elixirc_paths(:prod), do: ["lib/utils", "lib/*"]
   defp elixirc_paths(_), do: ["lib"]
+
+  defp package do
+    [
+      maintainers: ["Blockscout"],
+      licenses: ["Blockscout Software Licence"],
+      links: %{"GitHub" => "https://github.com/blockscout/blockscout"}
+    ]
+  end
 end

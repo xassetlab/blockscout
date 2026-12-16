@@ -18,12 +18,12 @@ for repo <- [
 
       # Chain-type dependent repos
       Explorer.Repo.Arbitrum,
+      Explorer.Repo.Bera,
       Explorer.Repo.Beacon,
       Explorer.Repo.Blackfort,
       Explorer.Repo.Celo,
       Explorer.Repo.Eden,
       Explorer.Repo.Filecoin,
-      Explorer.Repo.Mud,
       Explorer.Repo.Optimism,
       Explorer.Repo.PolygonEdge,
       Explorer.Repo.RSK,
@@ -32,8 +32,7 @@ for repo <- [
       Explorer.Repo.Stability,
       Explorer.Repo.Suave,
       Explorer.Repo.Zilliqa,
-      Explorer.Repo.ZkSync,
-      Explorer.Repo.Neon
+      Explorer.Repo.ZkSync
     ] do
   config :explorer, repo, timeout: :timer.seconds(80)
 end

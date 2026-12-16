@@ -16,7 +16,7 @@ defmodule Indexer.Block.Fetcher do
 
   alias EthereumJSONRPC.{Blocks, FetchedBeneficiaries}
   alias Explorer.{Chain, Repo}
-  alias Explorer.Chain.{Block, Hash, Import, Transaction, Wei, Withdrawal}
+  alias Explorer.Chain.{Block, Hash, Import, Log, Transaction, Wei, Withdrawal}
   alias Explorer.Chain.Block.Reward
   alias Explorer.Chain.Cache.{Accounts, BlockNumber, Transactions, Uncles}
   alias Explorer.Chain.Cache.Blocks, as: BlocksCache
@@ -295,7 +295,15 @@ defmodule Indexer.Block.Fetcher do
       async_match_arbitrum_messages_to_l2(arbitrum_transactions_for_further_handling)
 
       if chain_type() == :zilliqa do
-        inserted_logs = Map.get(inserted, :logs, [])
+        inserted_logs =
+          inserted
+          |> Map.get(:logs, [])
+          |> Log.preload_block()
+          |> Log.preload_transaction()
+          |> Log.preload_address()
+          |> Log.prepare_data()
+          |> Log.prepare_first_topic()
+
         inserted_transactions = Map.get(inserted, :transactions, [])
         Zrc2Tokens.fetch_zrc2_token_transfers_and_adapters(inserted_logs, inserted_transactions, range, callback_module)
       end
@@ -602,13 +610,13 @@ defmodule Indexer.Block.Fetcher do
         )
       end
 
-    {import_time, result} = :timer.tc(fn -> callback_module.import(state, options_with_broadcast) end)
+    {full_import_time, result} = :timer.tc(fn -> callback_module.import(state, options_with_broadcast) end)
 
     no_blocks_to_import = length(options_with_broadcast.blocks.params)
 
-    if no_blocks_to_import != 0 do
-      Prometheus.Instrumenter.set_block_import(import_time / no_blocks_to_import, callback_module)
-    end
+    import_time = if no_blocks_to_import > 0, do: full_import_time / no_blocks_to_import, else: nil
+
+    if import_time, do: Prometheus.Instrumenter.set_block_import(import_time, callback_module)
 
     result
   end

@@ -7,13 +7,16 @@ defmodule Explorer.Repo do
   require Logger
 
   alias Explorer.Repo.ConfigHelper
+  alias Explorer.Utility.AddressIdToAddressHash.Cache, as: AddressIdToAddressHashCache
 
   @doc """
   Dynamically loads the repository url from the
   DATABASE_URL environment variable.
   """
   def init(_, opts) do
-    ConfigHelper.init_repo_module(__MODULE__, opts)
+    {:ok, opts} = ConfigHelper.init_repo_module(__MODULE__, opts)
+
+    {:ok, AddressIdToAddressHashCache.add_invalidation_on_connect(opts)}
   end
 
   def logged_transaction(fun_or_multi, opts \\ []) do
@@ -126,7 +129,9 @@ defmodule Explorer.Repo do
       read_only: true
 
     def init(_, opts) do
-      ConfigHelper.init_repo_module(__MODULE__, opts)
+      {:ok, opts} = ConfigHelper.init_repo_module(__MODULE__, opts)
+
+      {:ok, AddressIdToAddressHashCache.add_invalidation_on_connect(opts)}
     end
   end
 
@@ -139,12 +144,12 @@ defmodule Explorer.Repo do
 
         # Chain-type dependent repos
         Explorer.Repo.Arbitrum,
+        Explorer.Repo.Bera,
         Explorer.Repo.Beacon,
         Explorer.Repo.Blackfort,
         Explorer.Repo.Celo,
         Explorer.Repo.Eden,
         Explorer.Repo.Filecoin,
-        Explorer.Repo.Mud,
         Explorer.Repo.Optimism,
         Explorer.Repo.PolygonEdge,
         Explorer.Repo.RSK,
@@ -153,8 +158,7 @@ defmodule Explorer.Repo do
         Explorer.Repo.Stability,
         Explorer.Repo.Suave,
         Explorer.Repo.Zilliqa,
-        Explorer.Repo.ZkSync,
-        Explorer.Repo.Neon
+        Explorer.Repo.ZkSync
       ] do
     defmodule repo do
       use Ecto.Repo,

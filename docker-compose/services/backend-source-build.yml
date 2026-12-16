@@ -1,34 +1,37 @@
 version: '3.9'
 
-# Variante de services/backend.yml que builda a imagem a partir do código-fonte
-# deste repositório (docker/Dockerfile) em vez de puxar ghcr.io/blockscout/blockscout.
+# Variante de services/backend.yml com o backend compilado a partir do
+# código-fonte DESTE repositório (docker/Dockerfile) em vez da imagem oficial —
+# mas compilado FORA do servidor do Coolify e publicado em
+# ghcr.io/geneticsayus/blockscout-backend; aqui só se faz pull.
 #
-# Motivo: a imagem pré-compilada está travada na v9.0.2 (ghcr.io/blockscout/blockscout
-# não publica há cerca de um ano), e recursos usados hoje só existem a partir da
-# v10.0.0 — por exemplo o auth de admin (API_SENSITIVE_ENDPOINTS_KEY) só passou a
-# aceitar a chave via header x-api-key na v10.0.0; na v9.0.2 ele só lê
-# ?api_key=... na query string. O HEAD deste repositório é v11.3.1.
+# Por que código-fonte: a imagem oficial está travada na v9.0.2 (nem o ghcr nem o
+# Docker Hub publicam tags versionadas novas), e recursos usados hoje só existem
+# a partir da v10.0.0 — por exemplo o auth de admin (API_SENSITIVE_ENDPOINTS_KEY)
+# só aceita a chave via header x-api-key a partir da v10.0.0.
 #
-# Build args replicados de .github/workflows/release-default.yml (o workflow
-# oficial que publica a imagem "default"/genérica, sem customização de chain) —
-# para o build daqui produzir o mesmo binário que o upstream publicaria.
+# Por que fora do servidor: a VPS do Coolify tem 7,8 GB de RAM e já roda outras
+# apps; compilar ali (Elixir aqui, Next.js no frontend) já derrubou o servidor
+# inteiro (ver services/frontend-source-build.yml).
+#
+# Para gerar uma versão nova, da raiz do repositório (o servidor é x86_64):
+#   docker buildx build --platform linux/amd64 -f docker/Dockerfile \
+#     --build-arg RELEASE_VERSION=<x.y.z> --build-arg BLOCKSCOUT_VERSION=v<x.y.z> \
+#     --build-arg DECODE_NOT_A_CONTRACT_CALLS=false --build-arg MIXPANEL_URL= \
+#     --build-arg MIXPANEL_TOKEN= --build-arg AMPLITUDE_URL= --build-arg AMPLITUDE_API_KEY= \
+#     -t ghcr.io/geneticsayus/blockscout-backend:v<x.y.z> --push .
+# Num Mac arm64 o build roda emulado e o Erlang/OTP 29 quebra logo no
+# `mix local.hex` (prim_tty / erlang:nif_error undef): use uma cópia do
+# docker/Dockerfile com `ENV ERL_FLAGS="+JMsingle true"` logo após o primeiro
+# FROM (só nas etapas de build; a imagem final não muda). Foi assim que a
+# v12.2.0 foi gerada.
+# Depois, trocar a tag abaixo. Build args replicados de
+# .github/workflows/release-default.yml (o workflow oficial da imagem "default",
+# sem customização de chain), para gerar o mesmo binário que o upstream.
 services:
   backend:
-    build:
-      # Contexto = raiz do repo (este arquivo vive em docker-compose/services/,
-      # então ../.. sobe até a raiz onde ficam apps/, config/, mix.exs, rel/,
-      # que o Dockerfile espera copiar).
-      context: ../..
-      dockerfile: docker/Dockerfile
-      args:
-        RELEASE_VERSION: '11.3.1'
-        BLOCKSCOUT_VERSION: 'v11.3.1'
-        DECODE_NOT_A_CONTRACT_CALLS: 'false'
-        MIXPANEL_URL: ''
-        MIXPANEL_TOKEN: ''
-        AMPLITUDE_URL: ''
-        AMPLITUDE_API_KEY: ''
-    pull_policy: build
+    image: ghcr.io/geneticsayus/blockscout-backend:v12.2.0
+    pull_policy: always
     restart: always
     stop_grace_period: 5m
     container_name: 'backend'

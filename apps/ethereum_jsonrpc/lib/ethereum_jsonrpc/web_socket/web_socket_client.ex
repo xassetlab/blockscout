@@ -140,7 +140,7 @@ defmodule EthereumJSONRPC.WebSocket.WebSocketClient do
   end
 
   def handle_frame({:text, text}, state) do
-    case Jason.decode(text) do
+    case Utils.JSON.decode(text) do
       {:ok, json} ->
         handle_response(json, state)
 
@@ -150,8 +150,18 @@ defmodule EthereumJSONRPC.WebSocket.WebSocketClient do
     end
   end
 
-  def handle_ping({:ping, ""}, state) do
-    {:reply, {:pong, ""}, state}
+  # WebSockex passes a ping without payload as `:ping`, not `{:ping, ""}`.
+  # go-ethereum sends such pings on a connection that has been idle for 60 s.
+  def handle_ping(:ping, state) do
+    {:reply, :pong, state}
+  end
+
+  def handle_ping({:ping, payload}, state) do
+    {:reply, {:pong, payload}, state}
+  end
+
+  def handle_pong(:pong, state) do
+    {:ok, state}
   end
 
   def handle_pong({:pong, _}, state) do
@@ -284,7 +294,7 @@ defmodule EthereumJSONRPC.WebSocket.WebSocketClient do
   end
 
   defp frame(request) do
-    {:text, Jason.encode!(request)}
+    {:text, Utils.JSON.encode!(request)}
   end
 
   defp handle_response(

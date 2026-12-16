@@ -3,7 +3,27 @@ defmodule BlockScoutWeb.Etherscan do
   @moduledoc """
   Documentation data for Etherscan-compatible API.
   """
-  use Utils.CompileTimeEnvHelper, bridged_tokens_enabled: [:block_scout_web, [Explorer.Chain.BridgedToken, :enabled]]
+  use Utils.CompileTimeEnvHelper,
+    bridged_tokens_enabled: [:block_scout_web, [Explorer.Chain.BridgedToken, :enabled]],
+    chain_type: [:explorer, :chain_type]
+
+  # Rollup L1 data fee fields (Etherscan naming) returned by `txlist`, `txlistinternal`, the `tokentx`
+  # family and `gettxinfo`. Present only on chain types storing an L1 fee (see `BlockScoutWeb.API.RPC.RPCView`).
+  @l1_fee_example_fields (case @chain_type do
+                            :optimism ->
+                              %{
+                                "L1FeesPaid" => "83741055139",
+                                "L1GasUsed" => "1600",
+                                "L1GasPrice" => "2227405",
+                                "L1FeeScalar" => "0.684"
+                              }
+
+                            :scroll ->
+                              %{"L1FeesPaid" => "83741055139"}
+
+                            _ ->
+                              %{}
+                          end)
 
   @account_balance_example_value %{
     "status" => "1",
@@ -86,6 +106,7 @@ defmodule BlockScoutWeb.Etherscan do
         "confirmations" => "5994246",
         "methodId" => "0xf00d4b5d"
       }
+      |> Map.merge(@l1_fee_example_fields)
     ]
   }
 
@@ -116,6 +137,7 @@ defmodule BlockScoutWeb.Etherscan do
         "isError" => "0",
         "errCode" => ""
       }
+      |> Map.merge(@l1_fee_example_fields)
     ]
   }
 
@@ -158,6 +180,7 @@ defmodule BlockScoutWeb.Etherscan do
           "0xa9059cbb00000000000000000000000021e21ba085289f81a86921de890eed30f1ad23750000000000000000000000000000000000000000000000008ac7230489e80000",
         "confirmations" => "199384"
       }
+      |> Map.merge(@l1_fee_example_fields)
     ]
   }
 
@@ -294,6 +317,74 @@ defmodule BlockScoutWeb.Etherscan do
   @token_gettokenholders_example_value_error %{
     "status" => "0",
     "message" => "Invalid contract address format",
+    "result" => nil
+  }
+
+  @token_tokenholderlist_example_value %{
+    "status" => "1",
+    "message" => "OK",
+    "result" => [
+      %{
+        "TokenHolderAddress" => "0x0000000000000000000000000000000000000000",
+        "TokenHolderQuantity" => "965208500001258757122850"
+      }
+    ]
+  }
+
+  @token_tokenholderlist_example_value_error %{
+    "status" => "0",
+    "message" => "Invalid contract address hash",
+    "result" => nil
+  }
+
+  @token_tokenholdercount_example_value %{
+    "status" => "1",
+    "message" => "OK",
+    "result" => "30506"
+  }
+
+  @token_tokenholdercount_example_value_error %{
+    "status" => "0",
+    "message" => "Contract address not found",
+    "result" => nil
+  }
+
+  @token_tokeninfo_example_value %{
+    "status" => "1",
+    "message" => "OK",
+    "result" => [
+      %{
+        "contractAddress" => "0x0000000000000000000000000000000000000000",
+        "tokenName" => "Example Token",
+        "symbol" => "ET",
+        "divisor" => "18",
+        "tokenType" => "ERC20",
+        "totalSupply" => "1000000000",
+        "blueCheckmark" => "false",
+        "description" => "",
+        "website" => "",
+        "email" => "",
+        "blog" => "",
+        "reddit" => "",
+        "slack" => "",
+        "facebook" => "",
+        "twitter" => "",
+        "bitcointalk" => "",
+        "github" => "",
+        "telegram" => "",
+        "wechat" => "",
+        "linkedin" => "",
+        "discord" => "",
+        "whitepaper" => "",
+        "tokenPriceUSD" => "0.000000000000000000",
+        "image" => ""
+      }
+    ]
+  }
+
+  @token_tokeninfo_example_value_error %{
+    "status" => "0",
+    "message" => "Contract address not found",
     "result" => nil
   }
 
@@ -536,32 +627,6 @@ defmodule BlockScoutWeb.Etherscan do
     "result" => nil
   }
 
-  @transaction_gettxinfo_example_value %{
-    "status" => "1",
-    "result" => %{
-      "blockNumber" => "3",
-      "confirmations" => "0",
-      "from" => "0x000000000000000000000000000000000000000c",
-      "gasLimit" => "91966",
-      "gasUsed" => "95123",
-      "gasPrice" => "100000",
-      "hash" => "0x0000000000000000000000000000000000000000000000000000000000000004",
-      "input" => "0x04",
-      "logs" => [
-        %{
-          "address" => "0x000000000000000000000000000000000000000e",
-          "data" => "0x00",
-          "topics" => ["First Topic", "Second Topic", "Third Topic", "Fourth Topic"]
-        }
-      ],
-      "success" => true,
-      "timeStamp" => "1541018182",
-      "to" => "0x000000000000000000000000000000000000000d",
-      "value" => "67612",
-      revertReason: "No credit of that type"
-    }
-  }
-
   @transaction_gettxreceiptstatus_example_value %{
     "status" => "1",
     "message" => "OK",
@@ -628,6 +693,43 @@ defmodule BlockScoutWeb.Etherscan do
     definition: "A nonnegative number roughly equivalent to computational steps.",
     example: ~s("122261")
   }
+
+  l1_fees_paid_type = %{
+    type: "wei",
+    definition:
+      "The rollup L1 data fee paid for the transaction, in wei. The total fee is gasUsed * gasPrice + L1FeesPaid. \"0\" when the fee is unknown (e.g. deposit transactions). For internal transactions this is the parent transaction's value.",
+    example: ~s("83741055139")
+  }
+
+  # Merged into the `Transaction`, `InternalTransaction`, `TokenTransfer` and `TransactionInfo` models below.
+  @l1_fee_doc_fields (case @chain_type do
+                        :optimism ->
+                          %{
+                            L1FeesPaid: l1_fees_paid_type,
+                            L1GasUsed: %{
+                              type: "gas",
+                              definition: "The L1 gas used to post the transaction's data. Empty when unknown.",
+                              example: ~s("1600")
+                            },
+                            L1GasPrice: %{
+                              type: "wei",
+                              definition:
+                                "The L1 gas price used to compute the L1 data fee, in wei. Empty when unknown.",
+                              example: ~s("2227405")
+                            },
+                            L1FeeScalar: %{
+                              type: "decimal",
+                              definition: "The L1 fee scalar applied to the L1 gas used. Empty when unknown.",
+                              example: ~s("0.684")
+                            }
+                          }
+
+                        :scroll ->
+                          %{L1FeesPaid: l1_fees_paid_type}
+
+                        _ ->
+                          %{}
+                      end)
 
   @address_hash_type %{
     type: "address hash",
@@ -710,33 +812,6 @@ defmodule BlockScoutWeb.Etherscan do
     example: ~s("No credit of that type")
   }
 
-  @logs_details %{
-    name: "Log Detail",
-    fields: %{
-      address: @address_hash_type,
-      topics: %{
-        type: "topics",
-        definition: "An array including the topics for the log.",
-        example: ~s(["0xf63780e752c6a54a94fc52715dbc5518a3b4c3c2833d301a204226548a2a8545"])
-      },
-      data: %{
-        type: "data",
-        definition: "Non-indexed log parameters.",
-        example: ~s("0x")
-      },
-      blockNumber: %{
-        type: "block number",
-        definition: "A nonnegative number used to identify blocks.",
-        example: ~s("0x5c958")
-      },
-      index: %{
-        type: "log index",
-        definition: "A nonnegative number used to identify logs.",
-        example: ~s("1")
-      }
-    }
-  }
-
   @token_holder_details %{
     name: "Token holder Detail",
     fields: %{
@@ -744,6 +819,18 @@ defmodule BlockScoutWeb.Etherscan do
       value: %{
         type: "value",
         definition: "A nonnegative number used to identify the balance of the target token.",
+        example: ~s("1000000000000000000")
+      }
+    }
+  }
+
+  @token_holder_list_details %{
+    name: "Token Holder",
+    fields: %{
+      TokenHolderAddress: @address_hash_type,
+      TokenHolderQuantity: %{
+        type: "value",
+        definition: "Token balance of the holder in the smallest token units.",
         example: ~s("1000000000000000000")
       }
     }
@@ -799,6 +886,11 @@ defmodule BlockScoutWeb.Etherscan do
     }
   }
 
+  # `pendingtxlist` renders no rollup L1 fee fields: pending transactions have no receipt yet.
+  @pending_transaction @transaction
+
+  @transaction Map.update!(@transaction, :fields, &Map.merge(&1, @l1_fee_doc_fields))
+
   @internal_transaction %{
     name: "InternalTransaction",
     fields: %{
@@ -837,6 +929,8 @@ defmodule BlockScoutWeb.Etherscan do
       }
     }
   }
+
+  @internal_transaction Map.update!(@internal_transaction, :fields, &Map.merge(&1, @l1_fee_doc_fields))
 
   @block_model %{
     name: "Block",
@@ -904,6 +998,8 @@ defmodule BlockScoutWeb.Etherscan do
       confirmations: @confirmation_type
     }
   }
+
+  @token_transfer_model Map.update!(@token_transfer_model, :fields, &Map.merge(&1, @l1_fee_doc_fields))
 
   @log %{
     name: "Log",
@@ -973,6 +1069,69 @@ defmodule BlockScoutWeb.Etherscan do
         example: ~s(true)
       },
       contractAddress: @address_hash_type
+    }
+  }
+
+  @token_info_unsupported_string_type %{
+    type: "string",
+    definition: "Not supported by Blockscout. Always an empty string, kept for Etherscan compatibility.",
+    example: ~s("")
+  }
+
+  @token_info_model %{
+    name: "TokenInfo",
+    fields: %{
+      contractAddress: @address_hash_type,
+      tokenName: @token_name_type,
+      symbol: @token_symbol_type,
+      divisor: @token_decimal_type,
+      tokenType: %{
+        type: "token type",
+        enum: ~s(["ERC20", "ERC721", "ERC1155", "ERC404", "ERC7984", "ERC8056"]),
+        enum_interpretation: %{
+          "ERC20" => "ERC-20 token standard",
+          "ERC721" => "ERC-721 token standard",
+          "ERC1155" => "ERC-1155 token standard",
+          "ERC404" => "ERC-404 token standard",
+          "ERC7984" => "ERC-7984 token standard",
+          "ERC8056" => "ERC-8056 token standard"
+        }
+      },
+      totalSupply: %{
+        type: "integer",
+        definition: "The total supply of the token.",
+        example: ~s("1000000000")
+      },
+      blueCheckmark: %{
+        type: "string",
+        definition: "Whether the token has been verified via the admin panel.",
+        example: ~s("false")
+      },
+      description: @token_info_unsupported_string_type,
+      website: @token_info_unsupported_string_type,
+      email: @token_info_unsupported_string_type,
+      blog: @token_info_unsupported_string_type,
+      reddit: @token_info_unsupported_string_type,
+      slack: @token_info_unsupported_string_type,
+      facebook: @token_info_unsupported_string_type,
+      twitter: @token_info_unsupported_string_type,
+      bitcointalk: @token_info_unsupported_string_type,
+      github: @token_info_unsupported_string_type,
+      telegram: @token_info_unsupported_string_type,
+      wechat: @token_info_unsupported_string_type,
+      linkedin: @token_info_unsupported_string_type,
+      discord: @token_info_unsupported_string_type,
+      whitepaper: @token_info_unsupported_string_type,
+      tokenPriceUSD: %{
+        type: "string",
+        definition: "Token price in USD with 18 decimal places. Zero if unknown.",
+        example: ~s("0.000000000000000000")
+      },
+      image: %{
+        type: "string",
+        definition: "URL of the token icon. Empty string if unknown.",
+        example: ~s("https://example.com/icon.png")
+      }
     }
   }
 
@@ -1114,37 +1273,6 @@ defmodule BlockScoutWeb.Etherscan do
     }
   }
 
-  @transaction_info_model %{
-    name: "TransactionInfo",
-    fields: %{
-      hash: @transaction_hash_type,
-      timeStamp: %{
-        type: "timestamp",
-        definition: "The transaction's block-timestamp.",
-        example: ~s("1439232889")
-      },
-      blockNumber: @block_number_type,
-      confirmations: @confirmation_type,
-      success: %{
-        type: "boolean",
-        definition: "Flag for success during transaction execution",
-        example: ~s(true)
-      },
-      from: @address_hash_type,
-      to: @address_hash_type,
-      value: @wei_type,
-      input: @input_type,
-      gasLimit: @wei_type,
-      gasUsed: @gas_type,
-      gasPrice: @wei_type,
-      logs: %{
-        type: "array",
-        array_type: @logs_details
-      },
-      revertReason: @revert_reason_type
-    }
-  }
-
   @transaction_status_model %{
     name: "TransactionStatus",
     fields: %{
@@ -1227,7 +1355,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@account_eth_get_balance_example_value),
+        example_value: Utils.JSON.encode!(@account_eth_get_balance_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -1265,7 +1393,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@account_balance_example_value),
+        example_value: Utils.JSON.encode!(@account_balance_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -1278,7 +1406,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@account_balance_example_value_error)
+        example_value: Utils.JSON.encode!(@account_balance_example_value_error)
       }
     ]
   }
@@ -1308,7 +1436,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@account_balancemulti_example_value),
+        example_value: Utils.JSON.encode!(@account_balancemulti_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -1324,7 +1452,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@account_balance_example_value_error)
+        example_value: Utils.JSON.encode!(@account_balance_example_value_error)
       }
     ]
   }
@@ -1358,7 +1486,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@account_pendingtxlist_example_value),
+        example_value: Utils.JSON.encode!(@account_pendingtxlist_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -1366,7 +1494,7 @@ defmodule BlockScoutWeb.Etherscan do
             message: @message_type,
             result: %{
               type: "array",
-              array_type: @transaction
+              array_type: @pending_transaction
             }
           }
         }
@@ -1374,7 +1502,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@account_txlist_example_value_error)
+        example_value: Utils.JSON.encode!(@account_txlist_example_value_error)
       }
     ]
   }
@@ -1444,7 +1572,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@account_txlist_example_value),
+        example_value: Utils.JSON.encode!(@account_txlist_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -1460,7 +1588,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@account_txlist_example_value_error)
+        example_value: Utils.JSON.encode!(@account_txlist_example_value_error)
       }
     ]
   }
@@ -1519,7 +1647,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@account_txlistinternal_example_value),
+        example_value: Utils.JSON.encode!(@account_txlistinternal_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -1535,7 +1663,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@account_txlistinternal_example_value_error)
+        example_value: Utils.JSON.encode!(@account_txlistinternal_example_value_error)
       }
     ]
   }
@@ -1592,7 +1720,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@account_tokentx_example_value),
+        example_value: Utils.JSON.encode!(@account_tokentx_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -1608,7 +1736,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@account_tokentx_example_value_error)
+        example_value: Utils.JSON.encode!(@account_tokentx_example_value_error)
       }
     ]
   }
@@ -1635,7 +1763,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@account_tokenbalance_example_value),
+        example_value: Utils.JSON.encode!(@account_tokenbalance_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -1652,7 +1780,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@account_tokenbalance_example_value_error)
+        example_value: Utils.JSON.encode!(@account_tokenbalance_example_value_error)
       }
     ]
   }
@@ -1673,7 +1801,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@account_tokenlist_example_value),
+        example_value: Utils.JSON.encode!(@account_tokenlist_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -1689,7 +1817,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@account_tokenbalance_example_value_error)
+        example_value: Utils.JSON.encode!(@account_tokenbalance_example_value_error)
       }
     ]
   }
@@ -1723,7 +1851,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@account_getminedblocks_example_value),
+        example_value: Utils.JSON.encode!(@account_getminedblocks_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -1739,7 +1867,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@account_getminedblocks_example_value_error)
+        example_value: Utils.JSON.encode!(@account_getminedblocks_example_value_error)
       }
     ]
   }
@@ -1767,7 +1895,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@account_listaccounts_example_value),
+        example_value: Utils.JSON.encode!(@account_listaccounts_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -1877,7 +2005,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@logs_getlogs_example_value),
+        example_value: Utils.JSON.encode!(@logs_getlogs_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -1893,7 +2021,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@logs_getlogs_example_value_error)
+        example_value: Utils.JSON.encode!(@logs_getlogs_example_value_error)
       }
     ]
   }
@@ -1916,7 +2044,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@token_gettoken_example_value),
+        example_value: Utils.JSON.encode!(@token_gettoken_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -1932,7 +2060,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@token_gettoken_example_value_error)
+        example_value: Utils.JSON.encode!(@token_gettoken_example_value_error)
       }
     ]
   }
@@ -1966,7 +2094,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@token_gettokenholders_example_value),
+        example_value: Utils.JSON.encode!(@token_gettokenholders_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -1982,7 +2110,132 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@token_gettokenholders_example_value_error)
+        example_value: Utils.JSON.encode!(@token_gettokenholders_example_value_error)
+      }
+    ]
+  }
+
+  @token_tokenholderlist_action %{
+    name: "tokenholderlist",
+    description: "Get the list of current token holders and their balances by contract address (Etherscan-compatible).",
+    required_params: [
+      %{
+        key: "contractaddress",
+        placeholder: "contractAddressHash",
+        type: "string",
+        description: "A 160-bit code used for identifying contracts."
+      }
+    ],
+    optional_params: [
+      %{
+        key: "page",
+        type: "integer",
+        description:
+          "A nonnegative integer that represents the page number to be used for pagination. 'offset' must be provided in conjunction."
+      },
+      %{
+        key: "offset",
+        type: "integer",
+        description:
+          "A nonnegative integer that represents the maximum number of records to return when paginating. 'page' must be provided in conjunction."
+      }
+    ],
+    responses: [
+      %{
+        code: "200",
+        description: "successful operation",
+        example_value: Utils.JSON.encode!(@token_tokenholderlist_example_value),
+        model: %{
+          name: "Result",
+          fields: %{
+            status: @status_type,
+            message: @message_type,
+            result: %{
+              type: "array",
+              array_type: @token_holder_list_details
+            }
+          }
+        }
+      },
+      %{
+        code: "200",
+        description: "error",
+        example_value: Utils.JSON.encode!(@token_tokenholderlist_example_value_error)
+      }
+    ]
+  }
+
+  @token_tokenholdercount_action %{
+    name: "tokenholdercount",
+    description: "Get the number of current token holders by contract address (Etherscan-compatible).",
+    required_params: [
+      %{
+        key: "contractaddress",
+        placeholder: "contractAddressHash",
+        type: "string",
+        description: "A 160-bit code used for identifying contracts."
+      }
+    ],
+    optional_params: [],
+    responses: [
+      %{
+        code: "200",
+        description: "successful operation",
+        example_value: Utils.JSON.encode!(@token_tokenholdercount_example_value),
+        model: %{
+          name: "Result",
+          fields: %{
+            status: @status_type,
+            message: @message_type,
+            result: %{
+              type: "integer",
+              definition: "The number of current token holders.",
+              example: ~s("30506")
+            }
+          }
+        }
+      },
+      %{
+        code: "200",
+        description: "error",
+        example_value: Utils.JSON.encode!(@token_tokenholdercount_example_value_error)
+      }
+    ]
+  }
+
+  @token_tokeninfo_action %{
+    name: "tokeninfo",
+    description: "Get token project details by contract address (Etherscan-compatible).",
+    required_params: [
+      %{
+        key: "contractaddress",
+        placeholder: "contractAddressHash",
+        type: "string",
+        description: "A 160-bit code used for identifying contracts."
+      }
+    ],
+    optional_params: [],
+    responses: [
+      %{
+        code: "200",
+        description: "successful operation",
+        example_value: Utils.JSON.encode!(@token_tokeninfo_example_value),
+        model: %{
+          name: "Result",
+          fields: %{
+            status: @status_type,
+            message: @message_type,
+            result: %{
+              type: "array",
+              array_type: @token_info_model
+            }
+          }
+        }
+      },
+      %{
+        code: "200",
+        description: "error",
+        example_value: Utils.JSON.encode!(@token_tokeninfo_example_value_error)
       }
     ]
   }
@@ -2081,7 +2334,7 @@ defmodule BlockScoutWeb.Etherscan do
         %{
           code: "200",
           description: "successful operation",
-          example_value: Jason.encode!(@token_bridgedtokenlist_example_value),
+          example_value: Utils.JSON.encode!(@token_bridgedtokenlist_example_value),
           model: %{
             name: "Result",
             fields: %{
@@ -2117,7 +2370,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@stats_tokensupply_example_value),
+        example_value: Utils.JSON.encode!(@stats_tokensupply_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -2134,7 +2387,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@token_gettoken_example_value_error)
+        example_value: Utils.JSON.encode!(@token_gettoken_example_value_error)
       }
     ]
   }
@@ -2148,7 +2401,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@stats_ethsupplyexchange_example_value),
+        example_value: Utils.JSON.encode!(@stats_ethsupplyexchange_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -2174,7 +2427,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@stats_ethsupply_example_value),
+        example_value: Utils.JSON.encode!(@stats_ethsupply_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -2200,7 +2453,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@stats_coinsupply_example_value),
+        example_value: Utils.JSON.encode!(@stats_coinsupply_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -2224,7 +2477,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@stats_coinprice_example_value),
+        example_value: Utils.JSON.encode!(@stats_coinprice_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -2256,7 +2509,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@stats_totalfees_example_value),
+        example_value: Utils.JSON.encode!(@stats_totalfees_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -2272,7 +2525,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@stats_totalfees_example_value_error)
+        example_value: Utils.JSON.encode!(@stats_totalfees_example_value_error)
       }
     ]
   }
@@ -2293,7 +2546,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful request",
-        example_value: Jason.encode!(@block_eth_block_number_example_value),
+        example_value: Utils.JSON.encode!(@block_eth_block_number_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -2322,7 +2575,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@block_getblockreward_example_value),
+        example_value: Utils.JSON.encode!(@block_getblockreward_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -2338,7 +2591,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@block_getblockreward_example_value_error)
+        example_value: Utils.JSON.encode!(@block_getblockreward_example_value_error)
       }
     ]
   }
@@ -2365,7 +2618,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@block_getblocknobytime_example_value),
+        example_value: Utils.JSON.encode!(@block_getblocknobytime_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -2381,7 +2634,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@block_getblocknobytime_example_value_error)
+        example_value: Utils.JSON.encode!(@block_getblocknobytime_example_value_error)
       }
     ]
   }
@@ -2430,7 +2683,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@contract_listcontracts_example_value),
+        example_value: Utils.JSON.encode!(@contract_listcontracts_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -2577,14 +2830,14 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@contract_verify_example_value),
+        example_value: Utils.JSON.encode!(@contract_verify_example_value),
         type: "model",
         model: @contract_model
       },
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@contract_verify_example_value_error)
+        example_value: Utils.JSON.encode!(@contract_verify_example_value_error)
       }
     ]
   }
@@ -2645,14 +2898,14 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@contract_verify_example_value),
+        example_value: Utils.JSON.encode!(@contract_verify_example_value),
         type: "model",
         model: @contract_model
       },
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@contract_verify_example_value_error)
+        example_value: Utils.JSON.encode!(@contract_verify_example_value_error)
       }
     ]
   }
@@ -2716,14 +2969,14 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@contract_verify_example_value),
+        example_value: Utils.JSON.encode!(@contract_verify_example_value),
         type: "model",
         model: @contract_model
       },
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@contract_verify_example_value_error)
+        example_value: Utils.JSON.encode!(@contract_verify_example_value_error)
       }
     ]
   }
@@ -2786,7 +3039,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@contract_verifysourcecode_example_value),
+        example_value: Utils.JSON.encode!(@contract_verifysourcecode_example_value),
         type: "model",
         model: @uid_response_model
       }
@@ -2809,7 +3062,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@contract_checkverifystatus_example_value),
+        example_value: Utils.JSON.encode!(@contract_checkverifystatus_example_value),
         type: "model",
         model: @status_response_model
       }
@@ -2832,7 +3085,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@contract_getabi_example_value),
+        example_value: Utils.JSON.encode!(@contract_getabi_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -2848,7 +3101,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@contract_getabi_example_value_error)
+        example_value: Utils.JSON.encode!(@contract_getabi_example_value_error)
       }
     ]
   }
@@ -2869,7 +3122,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@contract_getsourcecode_example_value),
+        example_value: Utils.JSON.encode!(@contract_getsourcecode_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -2885,50 +3138,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@contract_getsourcecode_example_value_error)
-      }
-    ]
-  }
-
-  @transaction_gettxinfo_action %{
-    name: "gettxinfo",
-    description: "Get transaction info.",
-    required_params: [
-      %{
-        key: "txhash",
-        placeholder: "transactionHash",
-        type: "string",
-        description: "Transaction hash. Hash of contents of the transaction."
-      }
-    ],
-    optional_params: [
-      %{
-        key: "index",
-        type: "integer",
-        description: "A nonnegative integer that represents the log index to be used for pagination."
-      }
-    ],
-    responses: [
-      %{
-        code: "200",
-        description: "successful operation",
-        example_value: Jason.encode!(@transaction_gettxinfo_example_value),
-        model: %{
-          name: "Result",
-          fields: %{
-            status: @status_type,
-            message: @message_type,
-            result: %{
-              type: "model",
-              model: @transaction_info_model
-            }
-          }
-        }
-      },
-      %{
-        code: "200",
-        description: "error",
-        example_value: Jason.encode!(@transaction_gettxreceiptstatus_example_value_error)
+        example_value: Utils.JSON.encode!(@contract_getsourcecode_example_value_error)
       }
     ]
   }
@@ -2949,7 +3159,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@transaction_gettxreceiptstatus_example_value),
+        example_value: Utils.JSON.encode!(@transaction_gettxreceiptstatus_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -2965,7 +3175,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@transaction_gettxreceiptstatus_example_value_error)
+        example_value: Utils.JSON.encode!(@transaction_gettxreceiptstatus_example_value_error)
       }
     ]
   }
@@ -2986,7 +3196,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "successful operation",
-        example_value: Jason.encode!(@transaction_getstatus_example_value),
+        example_value: Utils.JSON.encode!(@transaction_getstatus_example_value),
         model: %{
           name: "Result",
           fields: %{
@@ -3002,7 +3212,7 @@ defmodule BlockScoutWeb.Etherscan do
       %{
         code: "200",
         description: "error",
-        example_value: Jason.encode!(@transaction_getstatus_example_value_error)
+        example_value: Utils.JSON.encode!(@transaction_getstatus_example_value_error)
       }
     ]
   }
@@ -3031,11 +3241,14 @@ defmodule BlockScoutWeb.Etherscan do
 
   @base_token_actions [
     @token_gettoken_action,
-    @token_gettokenholders_action
+    @token_gettokenholders_action,
+    @token_tokenholderlist_action,
+    @token_tokenholdercount_action,
+    @token_tokeninfo_action
   ]
 
   @token_actions if @bridged_tokens_enabled,
-                   do: [@token_bridgedtokenlist_action, @base_token_actions],
+                   do: [@token_bridgedtokenlist_action | @base_token_actions],
                    else: @base_token_actions
 
   @token_module %{
@@ -3074,13 +3287,120 @@ defmodule BlockScoutWeb.Etherscan do
     ]
   }
 
+  @transaction_gettxinfo_example_result %{
+    "hash" => "0x9c81f44c29ff0226f835cd0a8a2f2a7eca6db52a711f8211b566fd15d3e0e8d4",
+    "timeStamp" => "1541018182",
+    "blockNumber" => "34092",
+    "confirmations" => "6005998",
+    "success" => true,
+    "from" => "0x8f0e5c6d1a2b3c4d5e6f708192a3b4c5d6e7f809",
+    "to" => "0x3b1c7e9d2f4a6b8c0d1e2f3a4b5c6d7e8f9a0b1c",
+    "value" => "0",
+    "input" =>
+      "0xa9059cbb0000000000000000000000005a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e70000000000000000000000000000000000000000000000000de0b6b3a7640000",
+    "gasLimit" => "122261",
+    "gasUsed" => "51627",
+    "gasPrice" => "1000000000",
+    "revertReason" => "",
+    "logs" => [
+      %{
+        "address" => "0x3b1c7e9d2f4a6b8c0d1e2f3a4b5c6d7e8f9a0b1c",
+        "topics" => [
+          "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+          "0x0000000000000000000000008f0e5c6d1a2b3c4d5e6f708192a3b4c5d6e7f809",
+          "0x0000000000000000000000005a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7",
+          nil
+        ],
+        "data" => "0x0000000000000000000000000000000000000000000000000de0b6b3a7640000",
+        "index" => "0"
+      }
+    ],
+    "next_page_params" => nil
+  }
+
+  @transaction_gettxinfo_example_value %{
+    "status" => "1",
+    "message" => "OK",
+    "result" => Map.merge(@transaction_gettxinfo_example_result, @l1_fee_example_fields)
+  }
+
+  @transaction_info_log_model %{
+    name: "TransactionInfoLog",
+    fields: %{
+      address: @address_hash_type,
+      topics: %{
+        type: "topics",
+        definition: "Topics of the log in order. Always four items, the missing ones are null.",
+        example: ~s(["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", null, null, null])
+      },
+      data: %{type: "data", definition: "Hex-encoded non-indexed log arguments.", example: ~s("0x")},
+      index: %{type: "log index", definition: "A nonnegative number used to identify logs.", example: ~s("1")}
+    }
+  }
+
+  @transaction_info_fields %{
+    hash: @transaction_hash_type,
+    timeStamp: %{
+      type: "timestamp",
+      definition: "Unix timestamp of the block the transaction was included in.",
+      example: ~s("1541018182")
+    },
+    blockNumber: @block_number_type,
+    confirmations: @confirmation_type,
+    success: %{type: "boolean", definition: "Flag for success during transaction execution", example: ~s(true)},
+    from: @address_hash_type,
+    to: @address_hash_type,
+    value: @wei_type,
+    input: @input_type,
+    gasLimit: @gas_type,
+    gasUsed: @gas_type,
+    gasPrice: @wei_type,
+    logs: %{type: "array", array_type: @transaction_info_log_model},
+    revertReason: @revert_reason_type
+  }
+
+  @transaction_info_model %{name: "TransactionInfo", fields: Map.merge(@transaction_info_fields, @l1_fee_doc_fields)}
+
+  @transaction_gettxinfo_result_model %{
+    name: "Result",
+    fields: %{status: @status_type, message: @message_type, result: %{type: "model", model: @transaction_info_model}}
+  }
+
+  @transaction_gettxinfo_action %{
+    name: "gettxinfo",
+    description: "Get a transaction by its hash, including execution status, gas data and a page of emitted logs.",
+    required_params: [
+      %{
+        key: "txhash",
+        placeholder: "transactionHash",
+        type: "string",
+        description: "Hash of the transaction to look up."
+      }
+    ],
+    optional_params: [
+      %{
+        key: "index",
+        type: "integer",
+        description: "A nonnegative integer that represents the log index to be used for pagination."
+      }
+    ],
+    responses: [
+      %{
+        code: "200",
+        description: "successful operation",
+        example_value: Utils.JSON.encode!(@transaction_gettxinfo_example_value),
+        model: @transaction_gettxinfo_result_model
+      },
+      %{
+        code: "200",
+        description: "error",
+        example_value: Utils.JSON.encode!(@transaction_gettxreceiptstatus_example_value_error)
+      }
+    ]
+  }
   @transaction_module %{
     name: "transaction",
-    actions: [
-      @transaction_gettxinfo_action,
-      @transaction_gettxreceiptstatus_action,
-      @transaction_getstatus_action
-    ]
+    actions: [@transaction_gettxinfo_action, @transaction_gettxreceiptstatus_action, @transaction_getstatus_action]
   }
 
   @documentation [

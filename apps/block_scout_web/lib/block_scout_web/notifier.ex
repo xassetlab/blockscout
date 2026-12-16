@@ -21,6 +21,14 @@ defmodule BlockScoutWeb.Notifier do
     block_broadcast_enrichment_timeout: [
       :block_scout_web,
       [BlockScoutWeb.Notifier, :block_broadcast_enrichment_timeout]
+    ],
+    transaction_broadcast_enrichment_disabled?: [
+      :block_scout_web,
+      [BlockScoutWeb.Notifier, :transaction_broadcast_enrichment_disabled]
+    ],
+    transaction_broadcast_enrichment_timeout: [
+      :block_scout_web,
+      [BlockScoutWeb.Notifier, :transaction_broadcast_enrichment_timeout]
     ]
 
   require Logger
@@ -35,6 +43,8 @@ defmodule BlockScoutWeb.Notifier do
     SmartContractView,
     TransactionView
   }
+
+  alias BlockScoutWeb.Notifiers.TransactionFeed
 
   alias BlockScoutWeb.{
     AddressContractVerificationViaFlattenedCodeView,
@@ -51,6 +61,7 @@ defmodule BlockScoutWeb.Notifier do
     Address,
     Address.CoinBalance,
     Address.Reputation,
+    Block,
     BlockNumberHelper,
     DenormalizationHelper,
     InternalTransaction,
@@ -59,19 +70,19 @@ defmodule BlockScoutWeb.Notifier do
     Transaction
   }
 
-  alias Explorer.Chain.Cache.Counters.{AddressesCount, AverageBlockTime, Helper}
+  alias Explorer.Chain.Cache.Counters.{AddressesAggregates, AverageBlockTime, Helper}
   alias Explorer.Chain.Supply.RSK
   alias Explorer.Chain.Transaction.History.TransactionStats
-  alias Explorer.MicroserviceInterfaces.{BENS, Metadata}
   alias Explorer.SmartContract.{CompilerVersion, Solidity.CodeCompiler}
   alias Phoenix.View
   alias Timex.Duration
 
-  import Explorer.MicroserviceInterfaces.BENS, only: [maybe_preload_ens_to_block: 1]
-  import Explorer.MicroserviceInterfaces.Metadata, only: [maybe_preload_metadata_to_block: 1]
+  import Explorer.Chain.Address.MetadataPreloader, only: [maybe_preload_ens_and_metadata: 3]
   import Explorer.Chain.SmartContract.Proxy.Models.Implementation, only: [proxy_implementations_association: 0]
 
   @check_broadcast_sequence_period 500
+  # The number of items the transaction broadcast enrichment timeout is meant for
+  @enrichment_timeout_batch_size 20
   @api_true [api?: true]
 
   case @chain_type do
@@ -117,7 +128,7 @@ defmodule BlockScoutWeb.Notifier do
   ]
 
   def handle_event({:chain_event, :addresses, type, addresses}) when type in [:realtime, :on_demand] do
-    addresses_count = AddressesCount.fetch()
+    addresses_count = AddressesAggregates.get_addresses_count()
 
     # TODO: delete duplicated event when old UI becomes deprecated
     Endpoint.local_broadcast("addresses_old:new_address", "count", %{count: addresses_count})
@@ -471,12 +482,17 @@ defmodule BlockScoutWeb.Notifier do
   end
 
   defp do_handle_blocks(blocks) do
-    last_broadcasted_block_number = Helper.fetch_from_ets_cache(:last_broadcasted_block, :number)
+    blocks =
+      blocks
+      |> Enum.sort_by(& &1.number, :asc)
+      |> preload_blocks_for_broadcast()
 
-    blocks
-    |> Enum.sort_by(& &1.number, :asc)
-    |> Enum.each(fn block ->
-      broadcast_latest_block?(block, last_broadcasted_block_number)
+    # The previous block number is a lookup of null rounds on Filecoin, so it is resolved for the whole batch at once
+    previous_block_numbers = blocks |> Enum.map(& &1.number) |> BlockNumberHelper.previous_block_numbers()
+
+    Enum.each(blocks, fn block ->
+      last_broadcasted_block_number = Helper.fetch_from_ets_cache(:last_broadcasted_block, :number)
+      broadcast_latest_block?(block, last_broadcasted_block_number, previous_block_numbers[block.number])
     end)
   end
 
@@ -580,33 +596,33 @@ defmodule BlockScoutWeb.Notifier do
     })
   end
 
-  defp broadcast_latest_block?(block, last_broadcasted_block_number) do
+  defp broadcast_latest_block?(block, last_broadcasted_block_number, previous_block_number) do
     cond do
       last_broadcasted_block_number == 0 ||
-        last_broadcasted_block_number == BlockNumberHelper.previous_block_number(block.number) ||
+        last_broadcasted_block_number == previous_block_number ||
           last_broadcasted_block_number < block.number - 4 ->
         broadcast_block(block)
         :ets.insert(:last_broadcasted_block, {:number, block.number})
 
-      last_broadcasted_block_number > BlockNumberHelper.previous_block_number(block.number) ->
+      last_broadcasted_block_number > previous_block_number ->
         broadcast_block(block)
 
       true ->
         Task.start_link(fn ->
-          schedule_broadcasting(block)
+          schedule_broadcasting(block, previous_block_number)
         end)
     end
   end
 
-  defp schedule_broadcasting(block) do
+  defp schedule_broadcasting(block, previous_block_number) do
     :timer.sleep(@check_broadcast_sequence_period)
     last_broadcasted_block_number = Helper.fetch_from_ets_cache(:last_broadcasted_block, :number)
 
-    if last_broadcasted_block_number == BlockNumberHelper.previous_block_number(block.number) do
+    if last_broadcasted_block_number == previous_block_number do
       broadcast_block(block)
       :ets.insert(:last_broadcasted_block, {:number, block.number})
     else
-      schedule_broadcasting(block)
+      schedule_broadcasting(block, previous_block_number)
     end
   end
 
@@ -683,18 +699,20 @@ defmodule BlockScoutWeb.Notifier do
     )
   end
 
-  defp broadcast_block(block) do
-    preloaded_block =
-      block
-      |> Repo.preload([
-        [miner: [:names, :smart_contract, proxy_implementations_association()]],
-        :transactions,
-        :rewards
-      ])
-      # TODO: theoretically might introduce performance issues,
-      # consider async broadcast of enrichment data
-      |> maybe_preload_enrichment_for_broadcast()
+  defp preload_blocks_for_broadcast(blocks) do
+    blocks
+    |> Repo.preload([
+      [miner: [:names, :smart_contract, proxy_implementations_association()]],
+      :transactions,
+      :rewards
+    ])
+    |> Block.preload_eip1559_config()
+    # TODO: the enrichment holds the broadcast of the whole batch back for up to
+    # its timeout, consider broadcasting the enrichment data separately
+    |> maybe_preload_enrichment_for_broadcast()
+  end
 
+  defp broadcast_block(preloaded_block) do
     average_block_time = AverageBlockTime.average_block_time()
 
     # TODO: delete duplicated event when old UI becomes deprecated
@@ -703,7 +721,7 @@ defmodule BlockScoutWeb.Notifier do
       average_block_time: average_block_time
     })
 
-    Endpoint.local_broadcast("blocks_old:#{to_string(block.miner_hash)}", "new_block", %{
+    Endpoint.local_broadcast("blocks_old:#{to_string(preloaded_block.miner_hash)}", "new_block", %{
       block: preloaded_block,
       average_block_time: average_block_time
     })
@@ -718,50 +736,43 @@ defmodule BlockScoutWeb.Notifier do
     }
 
     Endpoint.local_broadcast("blocks:new_block", "new_block", block_params_v2)
-    Endpoint.local_broadcast("blocks:#{to_string(block.miner_hash)}", "new_block", block_params_v2)
+    Endpoint.local_broadcast("blocks:#{to_string(preloaded_block.miner_hash)}", "new_block", block_params_v2)
   end
 
-  defp maybe_preload_enrichment_for_broadcast(block) do
-    if !block_broadcast_enrichment_disabled?() and (BENS.enabled?() or Metadata.enabled?()) do
-      preload_enrichment_for_broadcast(block)
+  defp maybe_preload_enrichment_for_broadcast(blocks) do
+    if block_broadcast_enrichment_disabled?() do
+      blocks
     else
-      block
+      # The timeout is per miner, and a single request asks about all miners of the batch
+      miners_count = blocks |> Enum.uniq_by(& &1.miner_hash) |> Enum.count()
+
+      maybe_preload_ens_and_metadata(blocks, :blocks, timeout: block_broadcast_enrichment_timeout() * miners_count)
     end
   end
 
-  defp preload_enrichment_for_broadcast(block) do
-    timeout = block_broadcast_enrichment_timeout()
+  # Adds the ENS names and the metadata (name tags) of the participants, as the
+  # REST lists of the same entities do, so that a pushed item names its
+  # addresses the same way as the item loaded by the page. Both microservices
+  # are asked once per broadcast batch, whatever the number of addresses, and
+  # the batch goes out without the enrichment if they do not answer in time.
+  #
+  # The timeout suits a batch of up to `@enrichment_timeout_batch_size` items.
+  # With `scale_timeout?` it grows with the size of the batch, since a single
+  # request asks about the addresses of all its items.
+  defp maybe_preload_participants_enrichment(items, entity_kind, scale_timeout? \\ false) do
+    if transaction_broadcast_enrichment_disabled?() do
+      items
+    else
+      timeout_factor =
+        if scale_timeout?,
+          do: items |> length() |> Kernel./(@enrichment_timeout_batch_size) |> ceil() |> max(1),
+          else: 1
 
-    results =
-      Task.Supervisor.async_stream_nolink(
-        Explorer.TaskSupervisor,
-        [
-          {:ens_domain_name, &maybe_preload_ens_to_block/1},
-          {:metadata, &maybe_preload_metadata_to_block/1}
-        ],
-        fn {field, preload_fun} ->
-          {field, preload_fun.(block)}
-        end,
-        timeout: timeout,
-        on_timeout: :kill_task,
-        ordered: false
+      maybe_preload_ens_and_metadata(items, entity_kind,
+        timeout: transaction_broadcast_enrichment_timeout() * timeout_factor
       )
-
-    Enum.reduce(results, block, fn
-      {:ok, {field, enriched_block}}, acc -> merge_enriched_miner_field(acc, enriched_block, field)
-      _, acc -> acc
-    end)
-  end
-
-  defp merge_enriched_miner_field(%{miner: %{} = miner} = block, %{miner: %{} = enriched_miner}, field) do
-    case Map.fetch(enriched_miner, field) do
-      {:ok, nil} -> block
-      {:ok, value} -> %{block | miner: Map.replace(miner, field, value)}
-      :error -> block
     end
   end
-
-  defp merge_enriched_miner_field(block, _enriched_block, _field), do: block
 
   defp broadcast_rewards(rewards) do
     {emission_rewards, validator_rewards} =
@@ -830,6 +841,8 @@ defmodule BlockScoutWeb.Notifier do
       Endpoint.local_broadcast(default_channel, event, %{
         String.to_existing_atom(event) => Enum.count(transactions)
       })
+
+      maybe_broadcast_transactions_feed(transactions, default_channel <> "_feed", event)
     end
 
     case Enum.filter(transactions, &transaction_has_subscribers?/1) do
@@ -837,19 +850,77 @@ defmodule BlockScoutWeb.Notifier do
         :ok
 
       relevant_transactions ->
-        prepared_transactions =
-          TransactionView.render("transactions.json", %{
-            transactions:
-              relevant_transactions
-              |> Repo.preload(transaction_broadcast_associations())
-              |> preload_participants(@transaction_address_fields),
-            conn: nil
-          })
+        prepared_transactions = render_transactions_for_broadcast(relevant_transactions)
 
         relevant_transactions
         |> Enum.zip(prepared_transactions)
         |> group_by_address_hashes_and_broadcast(event, :transactions, & &1["hash"])
     end
+  end
+
+  # Hands the transactions over to `BlockScoutWeb.Notifiers.TransactionFeed`,
+  # which renders and pushes them from its own process, so that the handling of
+  # the other events of the calling process (the blocks among them) does not
+  # wait for it. Nothing is done unless the feed is turned on and somebody
+  # listens to it on the current node.
+  defp maybe_broadcast_transactions_feed(transactions, feed_topic, event) do
+    if TransactionFeed.enabled?() and has_subscribers?(feed_topic) do
+      TransactionFeed.broadcast(transactions, feed_topic, event)
+    end
+
+    :ok
+  end
+
+  @doc """
+  Renders the transactions the way they are pushed to the websocket
+  subscribers: the items have the shape of the items of the
+  `/api/v2/transactions` list.
+
+  The associations, the address info of the participants and their ENS names
+  and metadata are loaded once for the whole list, whatever its length, hence
+  the callers are expected to bound the length of the list.
+
+  ## Parameters
+  - `transactions`: The transactions as they come with the `:transactions`
+    chain event, i.e. with no associations loaded.
+  - `options`: A keyword list of options:
+    - `:preload_token_transfers?` - whether to preload the token transfers of
+      the transactions. Defaults to `true`. The list items do not include the
+      transfers, only the `token_transfer` entry of `transaction_types` depends
+      on them, and the number of transfers of a transaction is unbounded. With
+      `false` that entry is derived from a single existence check instead, so
+      the rendered items are the same.
+    - `:scale_enrichment_timeout?` - whether the time given to the BENS and
+      Metadata microservices grows with the number of transactions (the
+      configured timeout per every 20 of them). Defaults to `false`: the
+      timeout is the configured one whatever the length of the list.
+
+  ## Returns
+  - The list of rendered transactions, in the order of `transactions`.
+  """
+  @spec render_transactions_for_broadcast([Transaction.t()],
+          preload_token_transfers?: boolean(),
+          scale_enrichment_timeout?: boolean()
+        ) :: [map()]
+  def render_transactions_for_broadcast(transactions, options \\ []) do
+    preload_token_transfers? = Keyword.get(options, :preload_token_transfers?, true)
+    scale_enrichment_timeout? = Keyword.get(options, :scale_enrichment_timeout?, false)
+
+    TransactionView.render("transactions.json", %{
+      transactions:
+        transactions
+        |> Repo.preload(transaction_broadcast_associations(preload_token_transfers?))
+        |> maybe_put_has_token_transfers(preload_token_transfers?)
+        |> preload_participants(@transaction_address_fields)
+        |> maybe_preload_participants_enrichment(:transactions, scale_enrichment_timeout?),
+      conn: nil
+    })
+  end
+
+  defp maybe_put_has_token_transfers(transactions, true), do: transactions
+
+  defp maybe_put_has_token_transfers(transactions, false) do
+    if API_V2.enabled?(), do: Transaction.put_has_token_transfers(transactions), else: transactions
   end
 
   # TODO: delete this function when old UI becomes deprecated
@@ -873,8 +944,8 @@ defmodule BlockScoutWeb.Notifier do
     end
   end
 
-  defp transaction_broadcast_associations do
-    if API_V2.enabled?(),
+  defp transaction_broadcast_associations(preload_token_transfers?) do
+    if API_V2.enabled?() and preload_token_transfers?,
       do: [
         :block,
         {:token_transfers, [token: Reputation.reputation_association()]} | @chain_type_transaction_associations
@@ -933,7 +1004,7 @@ defmodule BlockScoutWeb.Notifier do
 
         prepared_token_transfers =
           TransactionView.render("token_transfers.json", %{
-            token_transfers: relevant_token_transfers,
+            token_transfers: maybe_preload_participants_enrichment(relevant_token_transfers, :token_transfers),
             conn: nil
           })
 

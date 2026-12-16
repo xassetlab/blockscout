@@ -69,13 +69,13 @@ config :explorer, Explorer.Repo.Account,
 
 for repo <- [
       Explorer.Repo.Arbitrum,
+      Explorer.Repo.Bera,
       Explorer.Repo.Beacon,
       Explorer.Repo.Blackfort,
       Explorer.Repo.BridgedTokens,
       Explorer.Repo.Celo,
       Explorer.Repo.Eden,
       Explorer.Repo.Filecoin,
-      Explorer.Repo.Mud,
       Explorer.Repo.Optimism,
       Explorer.Repo.PolygonEdge,
       Explorer.Repo.RSK,
@@ -85,8 +85,7 @@ for repo <- [
       Explorer.Repo.Stability,
       Explorer.Repo.Suave,
       Explorer.Repo.Zilliqa,
-      Explorer.Repo.ZkSync,
-      Explorer.Repo.Neon
+      Explorer.Repo.ZkSync
     ] do
   config :explorer, repo,
     database: database,
@@ -106,6 +105,7 @@ config :logger, :explorer, path: Path.absname("logs/test/explorer.log")
 config :explorer, Explorer.Chain.Cache.ContractMethods, enabled: false
 
 config :explorer, Explorer.Chain.Cache.AddressTags, enabled: false, ttl: :timer.minutes(5)
+config :explorer, Explorer.Chain.Cache.Accounts.Refresher, enabled: false
 config :explorer, Explorer.Chain.Fetcher.CheckBytecodeMatchingOnDemand, enabled: false
 config :explorer, Explorer.Chain.Fetcher.FetchValidatorInfoOnDemand, enabled: false
 config :explorer, Explorer.Tags.AddressTag.Cataloger, enabled: false

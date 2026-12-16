@@ -38,6 +38,9 @@ defmodule Explorer.Chain.Token.Schema do
         field(:circulating_supply, :decimal)
         field(:transfer_count, :integer)
         field(:counters_updated_at, :integer)
+        field(:ui_multiplier, :decimal)
+        field(:new_ui_multiplier, :decimal)
+        field(:ui_multiplier_effective_at, :utc_datetime_usec)
 
         belongs_to(
           :contract_address,
@@ -73,6 +76,7 @@ defmodule Explorer.Chain.Token do
   * ERC-404
   * ZRC-2 (for Zilliqa chain type)
   * ERC-7984
+  * ERC-8056
 
   ## Token Specifications
 
@@ -83,8 +87,8 @@ defmodule Explorer.Chain.Token do
   * [ERC-404](https://github.com/Pandora-Labs-Org/erc404)
   * [ZRC-2](https://github.com/Zilliqa/ZRC/blob/main/zrcs/zrc-2.md)
   * [ERC-7984](https://github.com/ethereum/ERCs/blob/39197cde3e32d8fc7fde74c7d0ce5e67ad4de409/ERCS/erc-7984.md)
+  * [ERC-8056](https://eips.ethereum.org/EIPS/eip-8056)
   """
-  require Logger
 
   use Explorer.Schema
 
@@ -93,9 +97,9 @@ defmodule Explorer.Chain.Token do
   import Ecto.{Changeset, Query}
 
   alias Ecto.{Changeset, Multi}
-  alias Explorer.{Chain, SortingHelper}
+  alias Explorer.{Chain, PagingOptions, SortingHelper}
   alias Explorer.Chain.{Address, BridgedToken, Hash, Search, Token}
-  alias Explorer.Chain.Cache.{BackgroundMigrations, BlockNumber}
+  alias Explorer.Chain.Cache.BackgroundMigrations
   alias Explorer.Chain.Cache.Counters.TokenCounters
   alias Explorer.Chain.Import.Runner
   alias Explorer.Helper, as: ExplorerHelper
@@ -110,16 +114,16 @@ defmodule Explorer.Chain.Token do
     asc: :contract_address_hash
   ]
 
-  @derive {Poison.Encoder,
-           except: [
-             :__meta__,
-             :contract_address,
-             :inserted_at,
-             :updated_at,
-             :metadata_updated_at
-           ]}
+  # The exact reverse of `@default_sorting`
+  @reversed_default_sorting [
+    asc_nulls_first: :circulating_market_cap,
+    asc_nulls_first: :fiat_value,
+    asc_nulls_first: :holder_count,
+    desc: :name,
+    desc: :contract_address_hash
+  ]
 
-  @derive {Jason.Encoder,
+  @derive {JSON.Encoder,
            except: [
              :__meta__,
              :contract_address,
@@ -144,11 +148,18 @@ defmodule Explorer.Chain.Token do
   * `circulating_market_cap` - The circulating market cap of a token in a configured currency (USD by default).
   * `icon_url` - URL of the token's icon.
   * `is_verified_via_admin_panel` - is token verified via admin panel.
+  * `ui_multiplier` - ERC-8056 multiplier currently in effect, with 18 decimals
+    of precision. `nil` for tokens that do not implement ERC-8056.
+  * `new_ui_multiplier` - ERC-8056 multiplier scheduled to replace
+    `ui_multiplier` at `ui_multiplier_effective_at`.
+  * `ui_multiplier_effective_at` - moment `new_ui_multiplier` takes effect. Use
+    `effective_ui_multiplier/2` instead of reading `ui_multiplier` directly, as
+    the switch happens with no on-chain event to index.
   """
   Explorer.Chain.Token.Schema.generate()
 
   @required_attrs ~w(contract_address_hash type)a
-  @optional_attrs ~w(cataloged decimals name symbol total_supply skip_metadata total_supply_updated_at_block metadata_updated_at updated_at fiat_value circulating_market_cap circulating_supply icon_url is_verified_via_admin_panel volume_24h)a
+  @optional_attrs ~w(cataloged decimals name symbol total_supply skip_metadata total_supply_updated_at_block metadata_updated_at updated_at fiat_value circulating_market_cap circulating_supply icon_url is_verified_via_admin_panel volume_24h ui_multiplier new_ui_multiplier ui_multiplier_effective_at)a
 
   @doc """
     Returns the **ordered** list of allowed NFT type labels.
@@ -160,6 +171,28 @@ defmodule Explorer.Chain.Token do
       "ERC-1155",
       "ERC-404"
     ]
+
+  @doc """
+  Returns the [ERC-8056](https://eips.ethereum.org/EIPS/eip-8056) multiplier the
+  amounts of the token have to be displayed with at `at` (now by default), or
+  `nil` for tokens that do not implement ERC-8056.
+  """
+  @spec effective_ui_multiplier(t(), DateTime.t()) :: Decimal.t() | nil
+  def effective_ui_multiplier(token, at \\ DateTime.utc_now())
+
+  def effective_ui_multiplier(%__MODULE__{ui_multiplier: nil}, _at), do: nil
+
+  def effective_ui_multiplier(%__MODULE__{new_ui_multiplier: nil} = token, _at), do: token.ui_multiplier
+
+  def effective_ui_multiplier(%__MODULE__{ui_multiplier_effective_at: nil} = token, _at), do: token.ui_multiplier
+
+  def effective_ui_multiplier(%__MODULE__{} = token, at) do
+    if Timex.before?(at, token.ui_multiplier_effective_at) do
+      token.ui_multiplier
+    else
+      token.new_ui_multiplier
+    end
+  end
 
   @doc false
   def changeset(%Token{} = token, params \\ %{}) do
@@ -260,19 +293,13 @@ defmodule Explorer.Chain.Token do
   """
   @spec update(__MODULE__.t(), map(), boolean(), :base | :metadata_update) ::
           {:ok, __MODULE__.t()} | {:error, Ecto.Changeset.t()}
+  # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   def update(
         %__MODULE__{contract_address_hash: address_hash} = token,
         params \\ %{},
         info_from_admin_panel? \\ false,
         operation_type \\ :base
       ) do
-    params =
-      if Map.has_key?(params, :total_supply) do
-        Map.put(params, :total_supply_updated_at_block, BlockNumber.get_max())
-      else
-        params
-      end
-
     filtered_params = for({key, value} <- params, value !== "" && !is_nil(value), do: {key, value}) |> Enum.into(%{})
 
     token_changeset =
@@ -285,6 +312,7 @@ defmodule Explorer.Chain.Token do
             do: &1 |> Changeset.delete_change(:symbol) |> Changeset.delete_change(:name),
             else: &1
           )).()
+      |> clear_total_supply_block_on_unpinned_change(filtered_params)
 
     address_name_changeset =
       Address.Name.changeset(%Address.Name{}, Map.put(filtered_params, :address_hash, address_hash))
@@ -318,10 +346,19 @@ defmodule Explorer.Chain.Token do
         end
       )
       |> Multi.run(:token, fn repo, _ ->
-        with {:error, %Changeset{errors: [{^stale_error_field, {^stale_error_message, [_]}}]}} <-
-               repo.update(token_changeset, token_opts) do
-          # the original token passed into `update/2` as stale error means it is unchanged
-          {:ok, token}
+        {token_changeset, newer_stored_supply} =
+          drop_outdated_pinned_total_supply(repo, token_changeset, filtered_params)
+
+        case repo.update(token_changeset, token_opts) do
+          {:ok, updated_token} ->
+            {:ok, struct(updated_token, newer_stored_supply)}
+
+          {:error, %Changeset{errors: [{^stale_error_field, {^stale_error_message, [_]}}]}} ->
+            # the original token passed into `update/2` as stale error means it is unchanged
+            {:ok, token}
+
+          error ->
+            error
         end
       end)
       |> Repo.transaction()
@@ -335,6 +372,74 @@ defmodule Explorer.Chain.Token do
     end
   end
 
+  # `total_supply_updated_at_block` is the block at which `total_supply` was
+  # read, so the two are always written together, in the same UPDATE. A caller
+  # that pinned its `totalSupply()` call to a block passes that block. A new
+  # `total_supply` from an unpinned read (at "latest") clears the block: keeping
+  # the previous one could pair the new value with a block it was not read at,
+  # for instance a block stored meanwhile by a pinned read of another process.
+  # A pinned read always writes both, even when one of them equals the loaded
+  # token, which may be older than the row. An unpinned read that returns the
+  # loaded value changes neither.
+  defp clear_total_supply_block_on_unpinned_change(changeset, params) do
+    case params do
+      %{total_supply: _, total_supply_updated_at_block: _} ->
+        changeset
+        |> Changeset.force_change(:total_supply, Changeset.get_field(changeset, :total_supply))
+        |> Changeset.force_change(
+          :total_supply_updated_at_block,
+          Changeset.get_field(changeset, :total_supply_updated_at_block)
+        )
+
+      %{total_supply: _} ->
+        if Changeset.changed?(changeset, :total_supply),
+          do: Changeset.force_change(changeset, :total_supply_updated_at_block, nil),
+          else: changeset
+
+      _ ->
+        changeset
+    end
+  end
+
+  # A pinned `total_supply` must not replace one read at a later block: two
+  # pinned reads of the same token can finish out of order, for instance a slow
+  # on-demand refresh after a periodic update. The row is locked with the lock
+  # the following UPDATE takes anyway, and when its stored block is newer than
+  # the pinned one, `total_supply` and its block are left out of the update.
+  #
+  # Returns the changeset to apply and the stored `total_supply` fields to put
+  # on the returned token when they were kept, `%{}` otherwise. Must be called
+  # inside the transaction of the update.
+  @spec drop_outdated_pinned_total_supply(module(), Changeset.t(), map()) :: {Changeset.t(), map()}
+  defp drop_outdated_pinned_total_supply(
+         repo,
+         %Changeset{data: %__MODULE__{contract_address_hash: contract_address_hash}} = changeset,
+         %{total_supply: _, total_supply_updated_at_block: pinned_block}
+       ) do
+    stored_supply_query =
+      from(token in __MODULE__,
+        where: token.contract_address_hash == ^contract_address_hash,
+        select: map(token, [:total_supply, :total_supply_updated_at_block]),
+        lock: "FOR NO KEY UPDATE"
+      )
+
+    case repo.one(stored_supply_query) do
+      %{total_supply_updated_at_block: stored_block} = stored_supply
+      when is_integer(stored_block) and stored_block > pinned_block ->
+        changeset_without_supply =
+          changeset
+          |> Changeset.delete_change(:total_supply)
+          |> Changeset.delete_change(:total_supply_updated_at_block)
+
+        {changeset_without_supply, stored_supply}
+
+      _ ->
+        {changeset, %{}}
+    end
+  end
+
+  defp drop_outdated_pinned_total_supply(_repo, changeset, _params), do: {changeset, %{}}
+
   defp token_metadata_update_on_conflict do
     from(
       token in Token,
@@ -344,17 +449,24 @@ defmodule Explorer.Chain.Token do
           symbol: fragment("COALESCE(EXCLUDED.symbol, ?)", token.symbol),
           total_supply: fragment("COALESCE(EXCLUDED.total_supply, ?)", token.total_supply),
           decimals: fragment("COALESCE(EXCLUDED.decimals, ?)", token.decimals),
+          ui_multiplier: fragment("COALESCE(EXCLUDED.ui_multiplier, ?)", token.ui_multiplier),
+          new_ui_multiplier: fragment("COALESCE(EXCLUDED.new_ui_multiplier, ?)", token.new_ui_multiplier),
+          ui_multiplier_effective_at:
+            fragment("COALESCE(EXCLUDED.ui_multiplier_effective_at, ?)", token.ui_multiplier_effective_at),
           updated_at: fragment("GREATEST(?, EXCLUDED.updated_at)", token.updated_at),
           metadata_updated_at: fragment("GREATEST(?, EXCLUDED.metadata_updated_at)", token.metadata_updated_at)
         ]
       ],
       where:
         fragment(
-          "(EXCLUDED.name, EXCLUDED.symbol, EXCLUDED.total_supply, EXCLUDED.decimals) IS DISTINCT FROM (?, ?, ?, ?)",
+          "(EXCLUDED.name, EXCLUDED.symbol, EXCLUDED.total_supply, EXCLUDED.decimals, EXCLUDED.ui_multiplier, EXCLUDED.new_ui_multiplier, EXCLUDED.ui_multiplier_effective_at) IS DISTINCT FROM (?, ?, ?, ?, ?, ?, ?)",
           token.name,
           token.symbol,
           token.total_supply,
-          token.decimals
+          token.decimals,
+          token.ui_multiplier,
+          token.new_ui_multiplier,
+          token.ui_multiplier_effective_at
         )
     )
   end
@@ -363,16 +475,64 @@ defmodule Explorer.Chain.Token do
     from(token in __MODULE__, where: token.contract_address_hash in ^contract_address_hashes)
   end
 
+  @doc """
+  Locks the tokens with the given contract address hashes in the Token ShareLocks order (see docs: sharelocks.md).
+  Statements updating tokens take their locks with this query, as a subquery or in advance, so that the order is
+  the same everywhere.
+  """
+  @spec lock_query([Hash.Address.t() | binary()]) :: Ecto.Query.t()
+  def lock_query(contract_address_hashes) do
+    from(
+      token in __MODULE__,
+      where: token.contract_address_hash in ^contract_address_hashes,
+      select: token.contract_address_hash,
+      order_by: token.contract_address_hash,
+      lock: "FOR NO KEY UPDATE"
+    )
+  end
+
   def base_token_query(type, sorting) do
     query = from(t in Token, preload: [:contract_address])
 
-    query |> apply_filter(type) |> SortingHelper.apply_sorting(sorting, @default_sorting)
+    query |> apply_filter(type) |> SortingHelper.apply_sorting(sorting, default_sorting(sorting))
   end
 
-  def default_sorting, do: @default_sorting
+  @doc """
+  Returns the sorting which completes the one requested by the client.
+
+  The columns the client did not sort by break the ties in the direction of the
+  requested sorting: an ascending sorting is completed by the reversed default
+  one. This way the ascending order of the list is the exact reverse of the
+  descending one, and both are read from the same index of the `tokens` table
+  (`tokens_no_market_data_holder_count_name_hash_index`), forward or backward. With
+  the ties broken in the opposite direction, the index does not give the order of
+  the list sorted by the holders count ascending, and the tokens which share a
+  holders count (there are hundreds of thousands of tokens with no holders) are
+  sorted on each request.
+
+  ## Parameters
+  - `sorting`: The sorting requested by the client, `[]` if there is none.
+
+  ## Returns
+  - The sorting params to pass to `Explorer.SortingHelper` as the default ones.
+  """
+  @spec default_sorting(SortingHelper.sorting_params()) :: SortingHelper.sorting_params()
+  def default_sorting(sorting \\ [])
+
+  def default_sorting([{order, _field} | _]) when order in [:asc, :asc_nulls_first, :asc_nulls_last],
+    do: @reversed_default_sorting
+
+  def default_sorting(_sorting), do: @default_sorting
 
   @doc """
   Lists the top `t:__MODULE__.t/0`'s'.
+
+  `filter` narrows the list down: a `0x`-prefixed address hash matches the token
+  with that contract address only, any other string is full-text searched in the
+  tokens' names and symbols.
+
+  The list which is not searched in is read in two parts, the tokens which have
+  market data and the ones which do not, see `list_top_split_by_market_data/4`.
   """
   @spec list_top(String.t() | nil, [
           Chain.paging_options()
@@ -386,34 +546,141 @@ defmodule Explorer.Chain.Token do
     token_type = Keyword.get(options, :token_type, nil)
     sorting = Keyword.get(options, :sorting, [])
 
+    if split_by_market_data?(filter, paging_options) do
+      list_top_split_by_market_data(token_type, sorting, paging_options, options)
+    else
+      options
+      |> list_top_base_query()
+      |> apply_filter(token_type)
+      |> apply_search_filter(filter)
+      |> SortingHelper.apply_sorting(sorting, default_sorting(sorting))
+      |> SortingHelper.page_with_sorting(paging_options, sorting, default_sorting(sorting))
+      |> Chain.select_repo(options).all()
+    end
+  end
+
+  defp list_top_base_query(options) do
     necessity_by_association =
       Keyword.get(options, :necessity_by_association, %{
         :contract_address => :optional
       })
 
-    sorted_paginated_query =
-      Token
-      |> Chain.join_associations(necessity_by_association)
-      |> ExplorerHelper.maybe_hide_scam_addresses_with_select(:contract_address_hash, options)
-      |> apply_filter(token_type)
-      |> SortingHelper.apply_sorting(sorting, @default_sorting)
-      |> SortingHelper.page_with_sorting(paging_options, sorting, @default_sorting)
-
-    filtered_query =
-      case filter && Chain.string_to_address_hash(filter) do
-        {:ok, address_hash} ->
-          from(t in sorted_paginated_query, where: t.contract_address_hash == ^address_hash)
-
-        _ ->
-          case filter && filter !== "" && Search.prepare_search_term(filter) do
-            {:some, filter_term} -> apply_fts_filter(sorted_paginated_query, filter_term)
-            _ -> sorted_paginated_query
-          end
-      end
-
-    filtered_query
-    |> Chain.select_repo(options).all()
+    Token
+    |> Chain.join_associations(necessity_by_association)
+    |> ExplorerHelper.maybe_hide_scam_addresses_with_select(:contract_address_hash, options)
   end
+
+  # The split needs a page size, since each part of the list is cut to it, and both
+  # partial indexes: without them each part is a scan of the whole table. A searched
+  # list is short already, the search index narrows it down.
+  defp split_by_market_data?(filter, %PagingOptions{page_size: page_size}) when is_integer(page_size) do
+    (not is_binary(filter) or String.trim(filter) == "") and
+      BackgroundMigrations.get_heavy_indexes_create_tokens_no_market_data_holder_count_name_hash_index_finished() and
+      BackgroundMigrations.get_heavy_indexes_create_tokens_market_data_partial_index_finished()
+  end
+
+  defp split_by_market_data?(_filter, _paging_options), do: false
+
+  # Reads a page of the tokens list in two parts: the tokens which have a market cap
+  # or a fiat value, and the tokens which have neither.
+  #
+  # The second part is almost the whole table. Its tokens do not differ in the market
+  # columns, so in any sorting they go by the holders count, the name and the address
+  # hash, and `tokens_no_market_data_holder_count_name_hash_index` gives them in that
+  # order. The first part is a few thousand tokens at most, found by
+  # `tokens_market_data_partial_index` and sorted on each request. A single query over
+  # the whole table would need an index of all the tokens per sorting instead.
+  #
+  # Each part is ordered and cut to the page size on its own, then the two pages are
+  # merged into one. The second part is ordered by the columns of its index only: the
+  # planner does not conclude that the market columns are constant there, and does not
+  # take the index for the full `ORDER BY`. The page of each part still starts after
+  # the paging key in the full sorting, since the key may belong to the other part.
+  #
+  # The first query finds the address hashes of the page, the second one loads the tokens.
+  @spec list_top_split_by_market_data([String.t()] | nil, SortingHelper.sorting_params(), PagingOptions.t(), keyword()) ::
+          [__MODULE__.t()]
+  defp list_top_split_by_market_data(
+         token_type,
+         sorting,
+         %PagingOptions{page_size: page_size} = paging_options,
+         options
+       ) do
+    default_sorting = default_sorting(sorting)
+
+    no_market_data_sorting =
+      (sorting ++ default_sorting)
+      |> Enum.uniq_by(fn {_order, field} -> field end)
+      |> Enum.filter(fn {_order, field} -> field in [:holder_count, :name, :contract_address_hash] end)
+
+    part = fn market_data_condition, part_sorting, part_default_sorting ->
+      from(token in Token)
+      |> ExplorerHelper.maybe_hide_scam_addresses(:contract_address_hash, options)
+      |> apply_filter(token_type)
+      |> where(^market_data_condition)
+      |> SortingHelper.apply_sorting(part_sorting, part_default_sorting)
+      |> SortingHelper.page_with_sorting(paging_options, sorting, default_sorting)
+      |> select([token], %{
+        contract_address_hash: token.contract_address_hash,
+        circulating_market_cap: token.circulating_market_cap,
+        fiat_value: token.fiat_value,
+        holder_count: token.holder_count,
+        name: token.name
+      })
+    end
+
+    with_market_data =
+      part.(
+        dynamic([token], not is_nil(token.circulating_market_cap) or not is_nil(token.fiat_value)),
+        sorting,
+        default_sorting
+      )
+
+    without_market_data =
+      part.(
+        dynamic([token], is_nil(token.circulating_market_cap) and is_nil(token.fiat_value)),
+        no_market_data_sorting,
+        no_market_data_sorting
+      )
+
+    parts =
+      from(token in subquery(with_market_data), union_all: ^from(token in subquery(without_market_data)))
+
+    contract_address_hashes =
+      from(token in subquery(parts), select: token.contract_address_hash)
+      |> SortingHelper.apply_sorting(sorting, default_sorting)
+      |> limit(^page_size)
+      |> Chain.select_repo(options).all()
+
+    tokens_by_hash =
+      options
+      |> list_top_base_query()
+      |> where([token], token.contract_address_hash in ^contract_address_hashes)
+      |> Chain.select_repo(options).all()
+      |> Map.new(&{&1.contract_address_hash, &1})
+
+    Enum.flat_map(contract_address_hashes, &List.wrap(tokens_by_hash[&1]))
+  end
+
+  defp apply_search_filter(query, filter) when is_binary(filter) do
+    filter = String.trim(filter)
+
+    # `Chain.string_to_address_hash/1` also accepts any 20-byte binary as raw
+    # hash bytes, so only 42-byte `0x`-prefixed input is treated as an address,
+    # otherwise a 20-character name would never be full-text searched
+    with "0x" <> _ when byte_size(filter) == 42 <- filter,
+         {:ok, address_hash} <- Chain.string_to_address_hash(filter) do
+      where(query, [token], token.contract_address_hash == ^address_hash)
+    else
+      _ ->
+        case Search.prepare_search_term(filter) do
+          {:some, filter_term} -> apply_fts_filter(query, filter_term)
+          :none -> query
+        end
+    end
+  end
+
+  defp apply_search_filter(query, _filter), do: query
 
   @doc """
   Applies full-text search filtering to a token query.

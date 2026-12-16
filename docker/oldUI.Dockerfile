@@ -1,4 +1,4 @@
-FROM hexpm/elixir:1.19.4-erlang-27.3.4.6-alpine-3.22.2 AS builder-deps
+FROM hexpm/elixir:1.20.5-erlang-29.1.2-alpine-3.24.3 AS builder-deps
 
 WORKDIR /app
 
@@ -20,7 +20,6 @@ RUN mix local.hex --force
 RUN mix do deps.get, local.rebar --force, deps.compile --skip-umbrella-children
 
 COPY config ./config
-COPY rel ./rel
 COPY apps ./apps
 
 ##############################################################
@@ -56,8 +55,6 @@ ARG BRIDGED_TOKENS_ENABLED
 ENV BRIDGED_TOKENS_ENABLED=${BRIDGED_TOKENS_ENABLED}
 ARG API_GRAPHQL_MAX_COMPLEXITY
 ENV API_GRAPHQL_MAX_COMPLEXITY=${API_GRAPHQL_MAX_COMPLEXITY}
-ARG MUD_INDEXER_ENABLED
-ENV MUD_INDEXER_ENABLED=${MUD_INDEXER_ENABLED}
 
 # Run backend compilation
 RUN mix compile
@@ -67,18 +64,19 @@ RUN mkdir -p /opt/release && \
     mv _build/${MIX_ENV}/rel/blockscout /opt/release
 
 ##############################################################
-FROM hexpm/elixir:1.19.4-erlang-27.3.4.6-alpine-3.22.2
+FROM hexpm/elixir:1.20.5-erlang-29.1.2-alpine-3.24.3
 
-WORKDIR /app
-
-ARG BLOCKSCOUT_USER=blockscout
-ARG BLOCKSCOUT_GROUP=blockscout
-ARG BLOCKSCOUT_UID=10001
-ARG BLOCKSCOUT_GID=10001
+# Unprivileged runtime account. Fixed numeric IDs keep ownership of mounted volumes stable.
+ARG RUNTIME_USER=blockscout
+ARG RUNTIME_GROUP=blockscout
+ARG RUNTIME_UID=10001
+ARG RUNTIME_GID=10001
 
 RUN apk --no-cache --update add jq curl && \
-    addgroup --system --gid ${BLOCKSCOUT_GID} ${BLOCKSCOUT_GROUP} && \
-    adduser --system --uid ${BLOCKSCOUT_UID} --ingroup ${BLOCKSCOUT_GROUP} --disabled-password ${BLOCKSCOUT_USER}
+    addgroup -S -g "${RUNTIME_GID}" "${RUNTIME_GROUP}" && \
+    adduser -S -D -u "${RUNTIME_UID}" -G "${RUNTIME_GROUP}" "${RUNTIME_USER}"
+
+WORKDIR /app
 
 ENV DISABLE_WEBAPP=false
 ENV ADMIN_PANEL_ENABLED=false
@@ -94,20 +92,18 @@ ARG BRIDGED_TOKENS_ENABLED
 ENV BRIDGED_TOKENS_ENABLED=${BRIDGED_TOKENS_ENABLED}
 ARG API_GRAPHQL_MAX_COMPLEXITY
 ENV API_GRAPHQL_MAX_COMPLEXITY=${API_GRAPHQL_MAX_COMPLEXITY}
-ARG MUD_INDEXER_ENABLED
-ENV MUD_INDEXER_ENABLED=${MUD_INDEXER_ENABLED}
 
 ARG RELEASE_VERSION
 ENV RELEASE_VERSION=${RELEASE_VERSION}
 ARG BLOCKSCOUT_VERSION
 ENV BLOCKSCOUT_VERSION=${BLOCKSCOUT_VERSION}
 
-COPY --from=builder --chown=${BLOCKSCOUT_USER}:${BLOCKSCOUT_GROUP} /opt/release/blockscout .
-COPY --from=builder --chown=${BLOCKSCOUT_USER}:${BLOCKSCOUT_GROUP} /app/apps/explorer/node_modules ./node_modules
-COPY --from=builder --chown=${BLOCKSCOUT_USER}:${BLOCKSCOUT_GROUP} /app/config/config_helper.exs ./config/config_helper.exs
-COPY --from=builder --chown=${BLOCKSCOUT_USER}:${BLOCKSCOUT_GROUP} /app/config/config_helper.exs /app/releases/${RELEASE_VERSION}/config_helper.exs
-COPY --from=builder --chown=${BLOCKSCOUT_USER}:${BLOCKSCOUT_GROUP} /app/config/assets/precompiles-arbitrum.json ./config/assets/precompiles-arbitrum.json
+COPY --from=builder --chown=${RUNTIME_UID}:${RUNTIME_GID} /opt/release/blockscout ./
+COPY --from=builder --chown=${RUNTIME_UID}:${RUNTIME_GID} /app/apps/explorer/node_modules ./node_modules/
+COPY --from=builder --chown=${RUNTIME_UID}:${RUNTIME_GID} /app/config/config_helper.exs ./config/
+COPY --from=builder --chown=${RUNTIME_UID}:${RUNTIME_GID} /app/config/config_helper.exs ./releases/${RELEASE_VERSION}/
+COPY --from=builder --chown=${RUNTIME_UID}:${RUNTIME_GID} /app/config/assets/precompiles-arbitrum.json ./config/assets/
 
-RUN mkdir dets && mkdir temp && chown -R ${BLOCKSCOUT_USER}:${BLOCKSCOUT_GROUP} /app
+RUN mkdir dets && mkdir temp && chown -R ${RUNTIME_UID}:${RUNTIME_GID} /app
 
-USER ${BLOCKSCOUT_USER}:${BLOCKSCOUT_GROUP}
+USER ${RUNTIME_UID}:${RUNTIME_GID}

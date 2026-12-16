@@ -12,6 +12,7 @@ defmodule Explorer.Chain.Import.Runner.Address.CurrentTokenBalances do
   alias Explorer.Chain.Address.CurrentTokenBalance
   alias Explorer.Chain.{Hash, Import}
   alias Explorer.Chain.Import.Runner.{Address.TokenBalances, Tokens}
+  alias Explorer.Chain.Token.Erc404
   alias Explorer.Prometheus.Instrumenter
   alias Explorer.QueryHelper
 
@@ -104,7 +105,13 @@ defmodule Explorer.Chain.Import.Runner.Address.CurrentTokenBalances do
     end)
     |> Multi.run(:filter_params, fn repo, %{filter_ctb_placeholders: filtered_changes_list} ->
       Instrumenter.block_import_stage_runner(
-        fn -> filter_params(repo, filtered_changes_list) end,
+        fn ->
+          # the legacy-typed balances of a token retyped to ERC-404, see the function docs;
+          # runs before `filter_params/2`, which tells the fungible balances by the token id
+          repo
+          |> Erc404.normalize_imported_token_balances(filtered_changes_list)
+          |> then(&filter_params(repo, &1))
+        end,
         :block_following,
         :current_token_balances,
         :filter_params
@@ -233,15 +240,51 @@ defmodule Explorer.Chain.Import.Runner.Address.CurrentTokenBalances do
   defp pairs_with_other_qualifying_rows(_repo, [], _batch_triples, _timeout), do: MapSet.new()
 
   defp pairs_with_other_qualifying_rows(repo, pairs, batch_triples, timeout) do
-    ids =
-      Enum.map(pairs, fn {token_contract_address_hash, address_hash} ->
-        {address_hash.bytes, token_contract_address_hash.bytes}
+    batch_rows_count_by_pair =
+      Enum.frequencies_by(batch_triples, fn {address_hash_bytes, token_contract_address_hash_bytes, _token_id} ->
+        {address_hash_bytes, token_contract_address_hash_bytes}
       end)
 
-    query =
+    address_hashes = Enum.map(pairs, fn {_token_contract_address_hash, address_hash} -> address_hash end)
+
+    token_contract_address_hashes =
+      Enum.map(pairs, fn {token_contract_address_hash, _address_hash} -> token_contract_address_hash end)
+
+    # A pair with more qualifying rows than it has in the batch has a qualifying row outside the batch,
+    # so reading one row more than the batch rows of the pair is enough, even for an address holding
+    # many token ids of one ERC-1155/ERC-404 token.
+    rows_limits =
+      Enum.map(pairs, fn {token_contract_address_hash, address_hash} ->
+        Map.get(batch_rows_count_by_pair, {address_hash.bytes, token_contract_address_hash.bytes}, 0) + 1
+      end)
+
+    qualifying_rows_query =
       from(ctb in CurrentTokenBalance,
-        where: ^QueryHelper.tuple_in([:address_hash, :token_contract_address_hash], ids),
+        where:
+          ctb.address_hash == parent_as(:pair).address_hash and
+            ctb.token_contract_address_hash == parent_as(:pair).token_contract_address_hash,
         where: ctb.value > 0 or ctb.token_type == "ERC-7984",
+        limit: parent_as(:pair).rows_limit,
+        select: %{
+          token_contract_address_hash: ctb.token_contract_address_hash,
+          address_hash: ctb.address_hash,
+          token_id: ctb.token_id
+        }
+      )
+
+    # every pair is looked up separately by the unique index on
+    # (address_hash, token_contract_address_hash, COALESCE(token_id, -1))
+    query =
+      from(
+        pair in fragment(
+          "SELECT * FROM unnest(?, ?, ?) AS pair(address_hash, token_contract_address_hash, rows_limit)",
+          type(^address_hashes, {:array, Hash.Address}),
+          type(^token_contract_address_hashes, {:array, Hash.Address}),
+          type(^rows_limits, {:array, :integer})
+        ),
+        as: :pair,
+        inner_lateral_join: ctb in subquery(qualifying_rows_query),
+        on: true,
         select: {ctb.token_contract_address_hash, ctb.address_hash, ctb.token_id}
       )
 
@@ -269,7 +312,13 @@ defmodule Explorer.Chain.Import.Runner.Address.CurrentTokenBalances do
       |> Enum.concat(existing_ctb_with_token_id)
       |> Map.new(fn ctb ->
         {{ctb.address_hash, ctb.token_contract_address_hash, ctb.token_id},
-         %{block_number: ctb.block_number, value: ctb.value, value_fetched_at: ctb.value_fetched_at}}
+         %{
+           block_number: ctb.block_number,
+           value: ctb.value,
+           value_fetched_at: ctb.value_fetched_at,
+           retries_count: ctb.retries_count,
+           refetch_after: ctb.refetch_after
+         }}
       end)
 
     existing_keys =
@@ -326,7 +375,8 @@ defmodule Explorer.Chain.Import.Runner.Address.CurrentTokenBalances do
     # which is needed to force `fetched_current_token_balances` full index usage
     existing_ctb_query =
       """
-      SELECT address_hash, token_contract_address_hash, token_id, block_number, value, value_fetched_at
+      SELECT address_hash, token_contract_address_hash, token_id, block_number, value, value_fetched_at,
+             retries_count, refetch_after
       FROM address_current_token_balances
       WHERE (address_hash, token_contract_address_hash, COALESCE(token_id, -1)) IN (#{placeholders})
       """
@@ -336,14 +386,25 @@ defmodule Explorer.Chain.Import.Runner.Address.CurrentTokenBalances do
     existing_ctb_query
     |> repo.query!(query_params)
     |> Map.get(:rows, [])
-    |> Enum.map(fn [address_hash, token_contract_address_hash, token_id, block_number, value, value_fetched_at] ->
+    |> Enum.map(fn [
+                     address_hash,
+                     token_contract_address_hash,
+                     token_id,
+                     block_number,
+                     value,
+                     value_fetched_at,
+                     retries_count,
+                     refetch_after
+                   ] ->
       %{
         address_hash: address_hash,
         token_contract_address_hash: token_contract_address_hash,
         token_id: token_id,
         block_number: block_number,
         value: value,
-        value_fetched_at: value_fetched_at
+        value_fetched_at: value_fetched_at,
+        retries_count: retries_count,
+        refetch_after: refetch_after
       }
     end)
   end
@@ -358,9 +419,48 @@ defmodule Explorer.Chain.Import.Runner.Address.CurrentTokenBalances do
 
   # new ctb is the same height or older
   defp should_update?(new_ctb, existing_ctb) do
-    existing_ctb.block_number == new_ctb.block_number and not is_nil(Map.get(new_ctb, :value)) and
+    existing_ctb.block_number == new_ctb.block_number and
+      (fetched_value_update?(new_ctb, existing_ctb) or retry_metadata_update?(new_ctb, existing_ctb))
+  end
+
+  defp fetched_value_update?(new_ctb, existing_ctb) do
+    not is_nil(Map.get(new_ctb, :value)) and
       (is_nil(existing_ctb.value_fetched_at) or Timex.before?(existing_ctb.value_fetched_at, new_ctb.value_fetched_at))
   end
+
+  # A failed fetch of a still unfetched balance records its retry metadata
+  # (`retries_count`, `refetch_after`), so it is not picked again without backoff.
+  # A stale failure never lowers `retries_count` nor moves `refetch_after`
+  # earlier; a failure with the same count is kept when its `refetch_after` is
+  # later. Mirrors the last branch of `default_on_conflict/0`.
+  defp retry_metadata_update?(new_ctb, existing_ctb) do
+    new_retries_count = Map.get(new_ctb, :retries_count)
+
+    is_nil(Map.get(new_ctb, :value)) and is_nil(new_ctb.value_fetched_at) and not is_nil(new_retries_count) and
+      is_nil(existing_ctb.value_fetched_at) and
+      retries_count_advances?(new_retries_count, compare_refetch_after(new_ctb, existing_ctb), existing_ctb) and
+      (is_nil(existing_ctb.refetch_after) or compare_refetch_after(new_ctb, existing_ctb) in [:gt, :eq])
+  end
+
+  defp retries_count_advances?(_new_retries_count, _refetch_after_order, %{retries_count: nil}), do: true
+
+  defp retries_count_advances?(new_retries_count, refetch_after_order, %{retries_count: existing_retries_count}),
+    do:
+      new_retries_count > existing_retries_count or
+        (new_retries_count == existing_retries_count and refetch_after_order == :gt)
+
+  # Order of the new `refetch_after` relative to the stored one, `nil` when
+  # either is missing
+  defp compare_refetch_after(new_ctb, existing_ctb) do
+    new_refetch_after = Map.get(new_ctb, :refetch_after)
+
+    if new_refetch_after && existing_ctb.refetch_after,
+      do: DateTime.compare(to_utc_datetime(new_refetch_after), to_utc_datetime(existing_ctb.refetch_after))
+  end
+
+  # The raw SQL lookup of balances with a token id returns naive timestamps
+  defp to_utc_datetime(%NaiveDateTime{} = datetime), do: DateTime.from_naive!(datetime, "Etc/UTC")
+  defp to_utc_datetime(%DateTime{} = datetime), do: datetime
 
   @spec insert(Repo.t(), [map()], %{
           optional(:on_conflict) => Import.Runner.on_conflict(),
@@ -440,13 +540,47 @@ defmodule Explorer.Chain.Import.Runner.Address.CurrentTokenBalances do
           updated_at: fragment("GREATEST(EXCLUDED.updated_at, ?)", current_token_balance.updated_at)
         ]
       ],
+      # Keep in sync with `should_update?/2`. The branches are: a newer block; a
+      # fetched value of the same block, newer than the stored one; retry
+      # metadata of a failed fetch on a still unfetched row of the same block,
+      # which never lowers `retries_count` nor moves `refetch_after` earlier.
       where:
-        fragment("? < EXCLUDED.block_number", current_token_balance.block_number) or
-          (fragment("? = EXCLUDED.block_number", current_token_balance.block_number) and
-             fragment("EXCLUDED.value_fetched_at IS NOT NULL") and
-             fragment("EXCLUDED.value IS NOT NULL") and
-             (is_nil(current_token_balance.value_fetched_at) or
-                fragment("? < EXCLUDED.value_fetched_at", current_token_balance.value_fetched_at)))
+        fragment(
+          """
+          ? < EXCLUDED.block_number
+          OR (
+            ? = EXCLUDED.block_number
+            AND EXCLUDED.value_fetched_at IS NOT NULL
+            AND EXCLUDED.value IS NOT NULL
+            AND (? IS NULL OR ? < EXCLUDED.value_fetched_at)
+          )
+          OR (
+            ? = EXCLUDED.block_number
+            AND EXCLUDED.value_fetched_at IS NULL
+            AND EXCLUDED.value IS NULL
+            AND EXCLUDED.retries_count IS NOT NULL
+            AND ? IS NULL
+            AND (
+              ? IS NULL
+              OR EXCLUDED.retries_count > ?
+              OR (EXCLUDED.retries_count = ? AND EXCLUDED.refetch_after > ?)
+            )
+            AND (? IS NULL OR EXCLUDED.refetch_after >= ?)
+          )
+          """,
+          current_token_balance.block_number,
+          current_token_balance.block_number,
+          current_token_balance.value_fetched_at,
+          current_token_balance.value_fetched_at,
+          current_token_balance.block_number,
+          current_token_balance.value_fetched_at,
+          current_token_balance.retries_count,
+          current_token_balance.retries_count,
+          current_token_balance.retries_count,
+          current_token_balance.refetch_after,
+          current_token_balance.refetch_after,
+          current_token_balance.refetch_after
+        )
     )
   end
 end

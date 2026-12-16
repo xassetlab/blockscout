@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Address.CoinBalanceTest do
   use Explorer.DataCase
+  use Utils.CompileTimeEnvHelper, chain_type: [:explorer, :chain_type]
 
   alias Ecto.Changeset
   alias Explorer.Chain.Address.CoinBalance
   alias Explorer.Chain.{Address, Block, Wei}
   alias Explorer.PagingOptions
+  alias Explorer.Utility.MissingBlockRange
 
   describe "changeset/2" do
     test "is valid with address_hash, block_number, and value" do
@@ -21,6 +23,27 @@ defmodule Explorer.Chain.Address.CoinBalanceTest do
       assert length(errors) == 2
       assert Keyword.get_values(errors, :address_hash) == [{"can't be blank", [validation: :required]}]
       assert Keyword.get_values(errors, :block_number) == [{"can't be blank", [validation: :required]}]
+    end
+  end
+
+  describe "get_coin_balance/3" do
+    test "loads the transaction hash for the matching balance" do
+      address = insert(:address)
+      block = insert(:block)
+
+      transaction =
+        :transaction
+        |> insert(from_address: address, to_address: insert(:address), value: 1)
+        |> with_block(block)
+
+      insert(:fetched_balance,
+        address_hash: address.hash,
+        block_number: block.number,
+        value: 1_000
+      )
+
+      assert %{transaction_hash: transaction_hash} = CoinBalance.get_coin_balance(address.hash, block.number)
+      assert transaction_hash == transaction.hash
     end
   end
 
@@ -132,6 +155,26 @@ defmodule Explorer.Chain.Address.CoinBalanceTest do
       deltas = result |> Enum.map(fn cb -> cb.delta end)
       expected_deltas = [600, -300, 800, 500, -700] |> Enum.map(&Decimal.new(&1))
       assert(deltas == expected_deltas)
+    end
+
+    test "applies the paging key before computing deltas" do
+      address = insert(:address)
+
+      [b1, b2, b3, b4] =
+        [1000, 2200, 1500, 2000]
+        |> Enum.map(fn value ->
+          block = insert(:block)
+          insert(:fetched_balance, address_hash: address.hash, value: value, block_number: block.number)
+          block.number
+        end)
+
+      result =
+        address.hash
+        |> CoinBalance.fetch_coin_balances(%PagingOptions{page_size: 50, key: {b4}})
+        |> Repo.all()
+
+      assert Enum.map(result, & &1.block_number) == [b3, b2, b1]
+      assert Enum.map(result, & &1.delta) == Enum.map([-700, 1200, 1000], &Decimal.new/1)
     end
   end
 
@@ -300,6 +343,314 @@ defmodule Explorer.Chain.Address.CoinBalanceTest do
     end
   end
 
+  if @chain_type == :arc do
+    describe "address_hash_to_coin_balances/2 on Arc" do
+      @arc_native_token "0x3600000000000000000000000000000000000000"
+
+      setup do
+        original_arc = Application.get_env(:indexer, :arc) || []
+
+        Application.put_env(
+          :indexer,
+          :arc,
+          Keyword.merge(original_arc, arc_native_token_address: @arc_native_token)
+        )
+
+        on_exit(fn ->
+          Application.put_env(:indexer, :arc, original_arc)
+        end)
+
+        :ok
+      end
+
+      test "falls back to the synthetic native-token transfer when no regular tx involves the address" do
+        {:ok, native_token_address_hash} = Explorer.Chain.string_to_address_hash(@arc_native_token)
+        native_token_address = insert(:address, hash: native_token_address_hash)
+        insert(:token, contract_address: native_token_address)
+
+        address = insert(:address)
+        block = insert(:block)
+
+        transfer_transaction =
+          :transaction
+          |> insert()
+          |> with_block(block)
+
+        token_transfer =
+          insert(:token_transfer,
+            from_address: address,
+            token_contract_address: native_token_address,
+            transaction: transfer_transaction,
+            block: block,
+            block_number: block.number
+          )
+
+        insert(:fetched_balance, address_hash: address.hash, value: 100, block_number: block.number)
+
+        [coin_balance] =
+          CoinBalance.address_hash_to_coin_balances(address.hash, paging_options: %PagingOptions{page_size: 50})
+
+        assert coin_balance.transaction_hash == token_transfer.transaction_hash
+        assert coin_balance.transaction_hash == transfer_transaction.hash
+      end
+
+      test "prefers a regular transaction involving the address over the system token transfer" do
+        {:ok, native_token_address_hash} = Explorer.Chain.string_to_address_hash(@arc_native_token)
+        native_token_address = insert(:address, hash: native_token_address_hash)
+        insert(:token, contract_address: native_token_address)
+
+        address = insert(:address)
+        block = insert(:block)
+
+        regular_transaction =
+          :transaction
+          |> insert(from_address: address)
+          |> with_block(block)
+
+        transfer_transaction =
+          :transaction
+          |> insert()
+          |> with_block(block)
+
+        insert(:token_transfer,
+          from_address: address,
+          token_contract_address: native_token_address,
+          transaction: transfer_transaction,
+          block: block,
+          block_number: block.number
+        )
+
+        insert(:fetched_balance, address_hash: address.hash, value: 100, block_number: block.number)
+
+        [coin_balance] =
+          CoinBalance.address_hash_to_coin_balances(address.hash, paging_options: %PagingOptions{page_size: 50})
+
+        assert coin_balance.transaction_hash == regular_transaction.hash
+      end
+
+      test "returns nil transaction hash when neither a regular tx nor a system token transfer matches the balance" do
+        {:ok, native_token_address_hash} = Explorer.Chain.string_to_address_hash(@arc_native_token)
+        native_token_address = insert(:address, hash: native_token_address_hash)
+        insert(:token, contract_address: native_token_address)
+
+        address = insert(:address)
+        block = insert(:block)
+
+        unrelated_transaction =
+          :transaction
+          |> insert()
+          |> with_block(block)
+
+        insert(:token_transfer,
+          token_contract_address: native_token_address,
+          transaction: unrelated_transaction,
+          block: block,
+          block_number: block.number
+        )
+
+        insert(:fetched_balance, address_hash: address.hash, value: 100, block_number: block.number)
+
+        [coin_balance] =
+          CoinBalance.address_hash_to_coin_balances(address.hash, paging_options: %PagingOptions{page_size: 50})
+
+        assert is_nil(coin_balance.transaction_hash)
+      end
+
+      test "ignores token transfers on a different block" do
+        {:ok, native_token_address_hash} = Explorer.Chain.string_to_address_hash(@arc_native_token)
+        native_token_address = insert(:address, hash: native_token_address_hash)
+        insert(:token, contract_address: native_token_address)
+
+        address = insert(:address)
+        balance_block = insert(:block)
+        other_block = insert(:block)
+
+        other_transaction =
+          :transaction
+          |> insert()
+          |> with_block(other_block)
+
+        insert(:token_transfer,
+          from_address: address,
+          token_contract_address: native_token_address,
+          transaction: other_transaction,
+          block: other_block,
+          block_number: other_block.number
+        )
+
+        insert(:fetched_balance, address_hash: address.hash, value: 100, block_number: balance_block.number)
+
+        [coin_balance] =
+          CoinBalance.address_hash_to_coin_balances(address.hash, paging_options: %PagingOptions{page_size: 50})
+
+        assert is_nil(coin_balance.transaction_hash)
+      end
+    end
+  end
+
+  describe "delete_unchanged/3" do
+    setup do
+      %{address_hash: insert(:address).hash}
+    end
+
+    defp stored(address_hash) do
+      CoinBalance
+      |> where([cb], cb.address_hash == ^address_hash)
+      |> order_by([cb], asc: cb.block_number)
+      |> select([cb], {cb.block_number, cb.value})
+      |> Repo.all()
+      |> Enum.map(fn
+        {block_number, nil} -> {block_number, nil}
+        {block_number, %Wei{value: value}} -> {block_number, Decimal.to_integer(value)}
+      end)
+    end
+
+    test "deletes the rows whose value is the same as in the previous row", %{address_hash: address_hash} do
+      insert(:fetched_balance, address_hash: address_hash, block_number: 1, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 2, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 3, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 4, value: 150)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 5, value: 150)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 6, value: 100)
+
+      assert CoinBalance.delete_unchanged(0, 10) == 3
+      assert stored(address_hash) == [{1, 100}, {4, 150}, {6, 100}]
+    end
+
+    test "keeps the latest row of an address", %{address_hash: address_hash} do
+      insert(:fetched_balance, address_hash: address_hash, block_number: 1, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 2, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 3, value: 100)
+
+      assert CoinBalance.delete_unchanged(0, 10) == 1
+      assert stored(address_hash) == [{1, 100}, {3, 100}]
+    end
+
+    test "keeps the first row of an address and rows of other addresses", %{address_hash: address_hash} do
+      other_address_hash = insert(:address).hash
+      insert(:fetched_balance, address_hash: address_hash, block_number: 1, value: 0)
+      insert(:fetched_balance, address_hash: other_address_hash, block_number: 2, value: 0)
+
+      assert CoinBalance.delete_unchanged(0, 10) == 0
+      assert stored(address_hash) == [{1, 0}]
+      assert stored(other_address_hash) == [{2, 0}]
+    end
+
+    test "processes only the rows of the given block range", %{address_hash: address_hash} do
+      insert(:fetched_balance, address_hash: address_hash, block_number: 1, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 2, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 3, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 4, value: 100)
+
+      assert CoinBalance.delete_unchanged(3, 3) == 1
+      assert stored(address_hash) == [{1, 100}, {2, 100}, {4, 100}]
+    end
+
+    test "compares with a previous row below the block range", %{address_hash: address_hash} do
+      insert(:fetched_balance, address_hash: address_hash, block_number: 1, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 50, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 70, value: 100)
+
+      assert CoinBalance.delete_unchanged(40, 60) == 1
+      assert stored(address_hash) == [{1, 100}, {70, 100}]
+    end
+
+    test "keeps unfetched rows and the rows that follow them", %{address_hash: address_hash} do
+      insert(:fetched_balance, address_hash: address_hash, block_number: 1, value: 100)
+      insert(:unfetched_balance, address_hash: address_hash, block_number: 2)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 3, value: 100)
+
+      assert CoinBalance.delete_unchanged(0, 10) == 0
+      assert stored(address_hash) == [{1, 100}, {2, nil}, {3, 100}]
+    end
+
+    test "keeps the row when blocks between it and the previous row are not imported yet", %{
+      address_hash: address_hash
+    } do
+      insert(:fetched_balance, address_hash: address_hash, block_number: 1, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 5, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 9, value: 100)
+      Repo.insert!(%MissingBlockRange{from_number: 3, to_number: 2})
+
+      assert CoinBalance.delete_unchanged(0, 10) == 0
+      assert stored(address_hash) == [{1, 100}, {5, 100}, {9, 100}]
+    end
+
+    test "keeps the row when a missing block range starts below it and ends above it", %{address_hash: address_hash} do
+      insert(:fetched_balance, address_hash: address_hash, block_number: 1, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 5, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 9, value: 100)
+      Repo.insert!(%MissingBlockRange{from_number: 7, to_number: 4})
+
+      assert CoinBalance.delete_unchanged(0, 10) == 0
+      assert stored(address_hash) == [{1, 100}, {5, 100}, {9, 100}]
+    end
+
+    test "ignores missing block ranges outside the blocks between the rows", %{address_hash: address_hash} do
+      insert(:fetched_balance, address_hash: address_hash, block_number: 3, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 5, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 9, value: 100)
+      Repo.insert!(%MissingBlockRange{from_number: 2, to_number: 0})
+      Repo.insert!(%MissingBlockRange{from_number: 8, to_number: 5})
+
+      assert CoinBalance.delete_unchanged(0, 10) == 1
+      assert stored(address_hash) == [{3, 100}, {9, 100}]
+    end
+
+    test "keeps the row when internal transactions of a block below it are pending", %{address_hash: address_hash} do
+      insert(:fetched_balance, address_hash: address_hash, block_number: 1, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 5, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 9, value: 100)
+      block = insert(:block, number: 3)
+      insert(:pending_block_operation, block_hash: block.hash, block_number: block.number)
+
+      assert CoinBalance.delete_unchanged(0, 10) == 0
+      assert stored(address_hash) == [{1, 100}, {5, 100}, {9, 100}]
+    end
+
+    test "deletes the row when only its own block or the block of the previous row is pending", %{
+      address_hash: address_hash
+    } do
+      insert(:fetched_balance, address_hash: address_hash, block_number: 1, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 5, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 9, value: 100)
+
+      for number <- [1, 5] do
+        block = insert(:block, number: number)
+        insert(:pending_block_operation, block_hash: block.hash, block_number: block.number)
+      end
+
+      assert CoinBalance.delete_unchanged(0, 10) == 1
+      assert stored(address_hash) == [{1, 100}, {9, 100}]
+    end
+
+    test "keeps the rows above the lowest block with a pending transaction operation", %{address_hash: address_hash} do
+      for block_number <- [1, 5, 9, 11, 13] do
+        insert(:fetched_balance, address_hash: address_hash, block_number: block_number, value: 100)
+      end
+
+      for block_number <- [7, 12] do
+        transaction = :transaction |> insert() |> with_block(insert(:block, number: block_number))
+        insert(:pending_transaction_operation, transaction_hash: transaction.hash)
+      end
+
+      # block 5 is below the pending transaction of block 7, blocks 9 and 11 are above it
+      assert CoinBalance.delete_unchanged(0, 20) == 1
+      assert stored(address_hash) == [{1, 100}, {9, 100}, {11, 100}, {13, 100}]
+    end
+
+    test "deletes the row when the pending transaction operation is in its own block", %{address_hash: address_hash} do
+      insert(:fetched_balance, address_hash: address_hash, block_number: 1, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 5, value: 100)
+      insert(:fetched_balance, address_hash: address_hash, block_number: 9, value: 100)
+      transaction = :transaction |> insert() |> with_block(insert(:block, number: 5))
+      insert(:pending_transaction_operation, transaction_hash: transaction.hash)
+
+      assert CoinBalance.delete_unchanged(0, 10) == 1
+      assert stored(address_hash) == [{1, 100}, {9, 100}]
+    end
+  end
+
   describe "stream_unfetched_balances/2" do
     test "with `t:Explorer.Chain.Address.CoinBalance.t/0` with value_fetched_at with same `address_hash` and `block_number` " <>
            "does not return `t:Explorer.Chain.Block.t/0` `miner_hash`" do
@@ -313,6 +664,56 @@ defmodule Explorer.Chain.Address.CoinBalanceTest do
       update_balance_value(balance, 1)
 
       assert {:ok, []} = CoinBalance.stream_unfetched_balances([], &[&1 | &2])
+    end
+
+    test "does not return balances at block numbers below TRACE_FIRST_BLOCK" do
+      original_config = Application.get_env(:indexer, :trace_block_ranges)
+      on_exit(fn -> Application.put_env(:indexer, :trace_block_ranges, original_config) end)
+
+      %Address{hash: genesis_address_hash} = insert(:address)
+      %Address{hash: traceable_address_hash} = insert(:address)
+      insert(:unfetched_balance, address_hash: genesis_address_hash, block_number: 0)
+      insert(:unfetched_balance, address_hash: traceable_address_hash, block_number: 1)
+
+      Application.put_env(:indexer, :trace_block_ranges, "1..latest")
+
+      assert {:ok, [%{address_hash: ^traceable_address_hash, block_number: 1}]} =
+               CoinBalance.stream_unfetched_balances([], &[&1 | &2])
+
+      assert {:ok, [%{address_hash: ^traceable_address_hash, block_number: 1}]} =
+               CoinBalance.stream_unfetched_balances([], &[&1 | &2], true)
+    end
+
+    test "returns only balances within TRACE_BLOCK_RANGES" do
+      original_config = Application.get_env(:indexer, :trace_block_ranges)
+      on_exit(fn -> Application.put_env(:indexer, :trace_block_ranges, original_config) end)
+
+      %Address{hash: address_hash} = insert(:address)
+
+      for block_number <- [0, 5, 10, 15, 20, 25, 30] do
+        insert(:unfetched_balance, address_hash: address_hash, block_number: block_number)
+      end
+
+      Application.put_env(:indexer, :trace_block_ranges, "5..10,20..latest")
+
+      {:ok, balance_fields_list} = CoinBalance.stream_unfetched_balances([], &[&1 | &2])
+
+      assert balance_fields_list |> Enum.map(& &1.block_number) |> Enum.sort() == [5, 10, 20, 25, 30]
+    end
+
+    test "returns all unfetched balances when trace ranges are not configured" do
+      original_config = Application.get_env(:indexer, :trace_block_ranges)
+      on_exit(fn -> Application.put_env(:indexer, :trace_block_ranges, original_config) end)
+
+      %Address{hash: address_hash} = insert(:address)
+      insert(:unfetched_balance, address_hash: address_hash, block_number: 0)
+      insert(:unfetched_balance, address_hash: address_hash, block_number: 1)
+
+      Application.put_env(:indexer, :trace_block_ranges, "0..latest")
+
+      {:ok, balance_fields_list} = CoinBalance.stream_unfetched_balances([], &[&1 | &2])
+
+      assert balance_fields_list |> Enum.map(& &1.block_number) |> Enum.sort() == [0, 1]
     end
 
     test "with `t:Explorer.Chain.Address.CoinBalance.t/0` with value_fetched_at with same `address_hash` and `block_number` " <>

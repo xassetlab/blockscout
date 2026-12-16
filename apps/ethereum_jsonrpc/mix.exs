@@ -19,8 +19,9 @@ defmodule EthereumJSONRPC.MixProject do
       elixir: "~> 1.19",
       elixirc_paths: elixirc_paths(Mix.env()),
       lockfile: "../../mix.lock",
+      package: package(),
       start_permanent: Mix.env() == :prod,
-      version: "11.3.1"
+      version: "12.2.0"
     ]
   end
 
@@ -56,18 +57,17 @@ defmodule EthereumJSONRPC.MixProject do
   defp deps do
     [
       # CACerts bundle for `EthereumJSONRPC.WebSocket.WebSocketClient`
-      {:certifi, "~> 2.3"},
+      {:certifi, "~> 2.17"},
       # WebSocket-server for testing `EthereumJSONRPC.WebSocket.WebSocketClient`.
       {:cowboy, "~> 2.0", only: [:dev, :test]},
       # Static Type Checking
       {:dialyxir, "~> 1.1", only: [:dev, :test], runtime: false},
       {:ex_keccak, "~> 0.7.5"},
       # JSONRPC HTTP Post calls
-      {:httpoison, "~> 2.0"},
-      # Decode/Encode JSON for JSONRPC
-      {:jason, "~> 1.3"},
+      {:httpoison, "~> 3.0"},
+
       # Log errors and application output to separate files
-      {:logger_file_backend, "~> 0.0.10"},
+      {:logger_file_backend, "~> 0.1.1"},
       {:logger_json, "~> 7.0"},
       # Mocking `EthereumJSONRPC.Transport` and `EthereumJSONRPC.HTTP` so we avoid hitting real chains for local testing
       {:mox, "~> 1.3.2", only: [:test]},
@@ -76,20 +76,28 @@ defmodule EthereumJSONRPC.MixProject do
       {:spandex, "~> 3.0"},
       # `:spandex` integration with Datadog
       {:spandex_datadog, "~> 1.0"},
-      {:tesla, "~> 1.21.0"},
+      {:tesla, "~> 1.23.0"},
       # Convert unix timestamps in JSONRPC to DateTimes
-      {:timex, "~> 3.7.1"},
+      {:timex, "~> 4.0.0"},
       # Encode/decode function names and arguments
       {:ex_abi, "~> 0.8"},
       # `:verify_fun` for `Socket.Web.connect`
       {:ssl_verify_fun, "~> 1.1"},
       # `EthereumJSONRPC.WebSocket`
-      {:decimal, "~> 2.0"},
+      {:decimal, "~> 3.0"},
       {:decorator, "~> 1.4"},
-      {:hackney, "~> 1.18"},
+      {:hackney, "~> 4.0"},
       {:poolboy, "~> 1.5.2"},
       {:utils, in_umbrella: true},
       {:websockex, "~> 0.5.0"}
+    ]
+  end
+
+  defp package do
+    [
+      maintainers: ["Blockscout"],
+      licenses: ["Blockscout Software Licence"],
+      links: %{"GitHub" => "https://github.com/blockscout/blockscout"}
     ]
   end
 end

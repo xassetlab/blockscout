@@ -2,7 +2,7 @@
 defmodule BlockScoutWeb.Chain.MarketHistoryChartController do
   use BlockScoutWeb, :controller
 
-  alias Explorer.{Chain, Market}
+  alias Explorer.{Chain, Helper, Market}
 
   def show(conn, _params) do
     if ajax?(conn) do
@@ -34,7 +34,7 @@ defmodule BlockScoutWeb.Chain.MarketHistoryChartController do
 
   def available_supply({:ok, supply_for_days}, _exchange_rate) do
     supply_for_days
-    |> Jason.encode()
+    |> Utils.JSON.encode()
     |> case do
       {:ok, _data} ->
         current_date =
@@ -50,7 +50,7 @@ defmodule BlockScoutWeb.Chain.MarketHistoryChartController do
   end
 
   def encode_market_history_data(market_history_data, current_total_supply) when is_binary(current_total_supply) do
-    encode_market_history_data(market_history_data, Decimal.new(current_total_supply))
+    encode_market_history_data(market_history_data, Helper.string_to_decimal!(current_total_supply))
   end
 
   def encode_market_history_data(market_history_data, current_total_supply) do
@@ -62,9 +62,9 @@ defmodule BlockScoutWeb.Chain.MarketHistoryChartController do
       |> Map.put(:market_cap, market_cap)
       |> Map.take([:closing_price, :market_cap, :tvl, :date])
     end)
-    |> Jason.encode()
+    |> Utils.JSON.encode()
     |> case do
-      {:ok, data} -> Jason.decode!(data)
+      {:ok, data} -> Utils.JSON.decode!(data)
       _ -> []
     end
   end

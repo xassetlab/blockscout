@@ -47,17 +47,42 @@ defmodule EthereumJSONRPC.WebSocket.WebSocketClientTest do
     end
   end
 
+  describe "handle_ping/2" do
+    setup :example_state
+
+    test "replies to a ping without payload with a pong without payload", %{state: state} do
+      assert {:reply, :pong, ^state} = WebSocketClient.handle_ping(:ping, state)
+    end
+
+    test "replies to a ping with payload with a pong with the same payload", %{state: state} do
+      assert {:reply, {:pong, "payload"}, ^state} = WebSocketClient.handle_ping({:ping, "payload"}, state)
+      assert {:reply, {:pong, ""}, ^state} = WebSocketClient.handle_ping({:ping, ""}, state)
+    end
+  end
+
+  describe "handle_pong/2" do
+    setup :example_state
+
+    test "accepts a pong without payload", %{state: state} do
+      assert {:ok, ^state} = WebSocketClient.handle_pong(:pong, state)
+    end
+
+    test "accepts a pong with payload", %{state: state} do
+      assert {:ok, ^state} = WebSocketClient.handle_pong({:pong, "payload"}, state)
+    end
+  end
+
   describe "handle_frame/2" do
     setup :example_state
 
-    test "Jason.decode errors are broadcast to all subscribers", %{state: %WebSocketClient{url: url} = state} do
+    test "JSON decode errors are broadcast to all subscribers", %{state: %WebSocketClient{url: url} = state} do
       subscription_id = 1
       subscription_reference = make_ref()
       subscription = subscription(%{url: url, reference: subscription_reference})
       state = put_subscription(state, subscription_id, subscription)
 
       assert {:ok, ^state} = WebSocketClient.handle_frame({:text, ""}, state)
-      assert_receive {^subscription, {:error, %Jason.DecodeError{}}}
+      assert_receive {^subscription, {:error, {:unexpected_end, 0}}}
     end
   end
 

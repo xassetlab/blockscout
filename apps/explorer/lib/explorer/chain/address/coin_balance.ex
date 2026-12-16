@@ -7,8 +7,12 @@ defmodule Explorer.Chain.Address.CoinBalance do
 
   use Explorer.Schema
 
-  alias Explorer.{Chain, PagingOptions, Repo}
-  alias Explorer.Chain.{Address, Block, Hash, InternalTransaction, Transaction, Wei}
+  use Utils.RuntimeEnvHelper,
+    chain_type: [:explorer, :chain_type],
+    arc_native_token_address: [:indexer, [:arc, :arc_native_token_address]]
+
+  alias Explorer.{Chain, Helper, PagingOptions, Repo}
+  alias Explorer.Chain.{Address, Block, Hash, InternalTransaction, TokenTransfer, Transaction, Wei}
   alias Explorer.Chain.Address.CoinBalance
 
   @optional_fields ~w(value value_fetched_at)a
@@ -129,10 +133,15 @@ defmodule Explorer.Chain.Address.CoinBalance do
         ) :: {:ok, accumulator}
         when accumulator: term()
   def stream_unfetched_balances(initial, reducer, limited? \\ false) when is_function(reducer, 2) do
+    # Balances at non-traceable block numbers are skipped by the catch-up fetcher
+    # (see `Indexer.Fetcher.CoinBalance.Helper.run/3`), so they must be excluded
+    # here as well. Otherwise they are never marked as fetched and, once their
+    # count reaches the init query limit, they shadow all fetchable balances.
     query =
       from(
         balance in CoinBalance,
         where: is_nil(balance.value_fetched_at),
+        where: ^Helper.traceable_block_numbers_dynamic(:block_number),
         select: %{address_hash: balance.address_hash, block_number: balance.block_number}
       )
 
@@ -163,7 +172,190 @@ defmodule Explorer.Chain.Address.CoinBalance do
   def get_coin_balance(address_hash, block_number, options \\ []) do
     query = fetch_coin_balance(address_hash, block_number)
 
-    Chain.select_repo(options).one(query)
+    case Chain.select_repo(options).one(query) do
+      nil ->
+        nil
+
+      balance ->
+        [balance] = preload_transactions([balance], options)
+        balance
+    end
+  end
+
+  @doc """
+  Returns the lowest consensus block of the given block range that does not
+  have the coin balance of its miner, or `nil` when every consensus block of
+  the range has it.
+
+  The block itself and its coin balances are written by different stages of an
+  import, in separate database transactions, so a block can exist for a while
+  (or for good, if the indexer stops in between) without its coin balances. The
+  coin balances of a block are all written in one transaction, and the one of
+  the block miner is always among them. So the coin balance of the miner at the
+  block number tells that the coin balances of that block are imported, as long
+  as the block has not been through `delete_unchanged/3` yet, which can delete
+  it.
+
+  Only the miner's row is taken as the evidence, not any row at the block
+  number: a coin balance of another address can be written at any block by the
+  on-demand fetcher, independently of the block import.
+
+  A block that was left without coin balances for good looks the same as a
+  block that is still being imported. With the `:updated_since` option only the
+  blocks written at or after that moment are looked at: an import of a block
+  moves its `updated_at` forward, unless it was written within the last hour
+  and nothing in it changes (see `Explorer.Chain.Import.Runner.Blocks`), so a
+  block that was not written for much longer than that is not being imported.
+
+  ## Parameters
+  - `from_block_number`: the lowest block number of the range, inclusive.
+  - `to_block_number`: the highest block number of the range, inclusive.
+  - `options`: `:updated_since` is the `t:DateTime.t/0` the blocks updated
+    before which are ignored. All the blocks are looked at by default.
+
+  ## Returns
+  - The lowest block number without the coin balance of its miner, or `nil`.
+  """
+  @spec min_block_number_without_miner_coin_balance(Block.block_number(), Block.block_number(), keyword()) ::
+          Block.block_number() | nil
+  def min_block_number_without_miner_coin_balance(from_block_number, to_block_number, options \\ [])
+      when is_integer(from_block_number) and is_integer(to_block_number) do
+    updated_since_filter =
+      case Keyword.get(options, :updated_since) do
+        nil -> true
+        updated_since -> dynamic([block], block.updated_at >= ^updated_since)
+      end
+
+    query =
+      from(block in Block,
+        as: :block,
+        where: block.consensus == true,
+        where: block.number >= ^from_block_number and block.number <= ^to_block_number,
+        where: ^updated_since_filter,
+        where:
+          not exists(
+            from(cb in CoinBalance,
+              where: cb.block_number == parent_as(:block).number and cb.address_hash == parent_as(:block).miner_hash,
+              select: 1
+            )
+          ),
+        select: min(block.number)
+      )
+
+    Repo.one(query, timeout: :infinity)
+  end
+
+  @doc """
+  Deletes the coin balances of the given block range whose value is the same as
+  in the previous coin balance of the address, so that the table keeps only
+  balance changes.
+
+  A coin balance is written for every block an address is touched in, whether or
+  not its balance changes there. Such a row can be deleted once no row can show
+  up between it and the previous one anymore: a row that arrives later with
+  another value would otherwise become the latest known balance for the deleted
+  block. So a row is left in place when
+
+    * it is the latest row of the address: the latest observation of an address
+      stays, so that `last_coin_balance_timestamp/1` and the readers of the
+      latest row keep seeing the block the balance was last checked at;
+    * the previous row is not fetched yet;
+    * a missing block range overlaps the blocks between the two rows;
+    * a block between the two rows has a pending block operation: its internal
+      transactions are not fetched, and they can bring a balance change that is
+      not known yet;
+    * a transaction of a block below the row has a pending transaction
+      operation. Those operations carry no block number of their own, so
+      instead of probing the blocks between the two rows for every row, the
+      lowest block with such a transaction is found once per statement and
+      every row above it is left in place.
+
+  The pending operations are checked regardless of whether the internal
+  transactions fetcher is enabled: they are the only evidence that the balance
+  changes of a block are all known.
+
+  A missing block range `[to_number, from_number]` overlaps the blocks between
+  the rows either when its upper bound is among them, or when it starts among
+  them and ends at or above the row. Both cases are probed through the
+  `from_number` index with bounds on both sides. The second probe looks only at
+  the lowest range at or above the row, which is enough because the ranges do
+  not overlap.
+
+  The caller is responsible for passing only the blocks at and below which
+  every block is either fully imported or recorded as missing: head blocks are
+  imported concurrently and out of order, and a block that is still being
+  imported has neither coin balances, nor a pending block operation, nor
+  necessarily a missing block range yet. See
+  `min_block_number_without_miner_coin_balance/3` and
+  `Indexer.Fetcher.CoinBalance.Compactor`.
+
+  ## Parameters
+  - `from_block_number`: the lowest block number of the range, inclusive.
+  - `to_block_number`: the highest block number of the range, inclusive.
+  - `options`: `:timeout` of the statement, `:infinity` by default.
+
+  ## Returns
+  - The number of the deleted rows.
+  """
+  @spec delete_unchanged(Block.block_number(), Block.block_number(), keyword()) :: non_neg_integer()
+  def delete_unchanged(from_block_number, to_block_number, options \\ [])
+      when is_integer(from_block_number) and is_integer(to_block_number) do
+    # The statement is a literal: the block numbers are passed as parameters.
+    # Enforce CoinBalance ShareLocks order (see docs: sharelocks.md)
+    %{num_rows: deleted_count} =
+      Repo.query!(
+        """
+        WITH pending_transactions AS MATERIALIZED (
+          SELECT min(t.block_number) AS min_block_number
+          FROM pending_transaction_operations AS pto
+          INNER JOIN transactions AS t ON t.hash = pto.transaction_hash
+        ),
+        unchanged AS (
+          SELECT cb.address_hash, cb.block_number
+          FROM address_coin_balances AS cb
+          CROSS JOIN LATERAL (
+            SELECT p.block_number, p.value
+            FROM address_coin_balances AS p
+            WHERE p.address_hash = cb.address_hash AND p.block_number < cb.block_number
+            ORDER BY p.block_number DESC
+            LIMIT 1
+          ) AS previous
+          WHERE cb.block_number BETWEEN $1 AND $2
+            AND cb.value IS NOT NULL
+            AND previous.value = cb.value
+            AND EXISTS (
+              SELECT 1 FROM address_coin_balances AS following
+              WHERE following.address_hash = cb.address_hash AND following.block_number > cb.block_number
+            )
+            AND NOT COALESCE((
+              SELECT pending_transactions.min_block_number < cb.block_number FROM pending_transactions
+            ), FALSE)
+            AND NOT EXISTS (
+              SELECT 1 FROM missing_block_ranges AS mbr
+              WHERE mbr.from_number > previous.block_number AND mbr.from_number < cb.block_number
+            )
+            AND NOT COALESCE((
+              SELECT mbr.to_number < cb.block_number FROM missing_block_ranges AS mbr
+              WHERE mbr.from_number >= cb.block_number
+              ORDER BY mbr.from_number ASC
+              LIMIT 1
+            ), FALSE)
+            AND NOT EXISTS (
+              SELECT 1 FROM pending_block_operations AS pbo
+              WHERE pbo.block_number > previous.block_number AND pbo.block_number < cb.block_number
+            )
+          ORDER BY cb.address_hash ASC, cb.block_number ASC
+          FOR UPDATE OF cb
+        )
+        DELETE FROM address_coin_balances AS cb
+        USING unchanged
+        WHERE cb.address_hash = unchanged.address_hash AND cb.block_number = unchanged.block_number
+        """,
+        [from_block_number, to_block_number],
+        timeout: Keyword.get(options, :timeout, :infinity)
+      )
+
+    deleted_count
   end
 
   @doc """
@@ -199,7 +391,6 @@ defmodule Explorer.Chain.Address.CoinBalance do
     balances_raw =
       address_hash
       |> fetch_coin_balances(paging_options)
-      |> page_coin_balances(paging_options)
       |> Chain.select_repo(options).all()
       |> preload_transactions(options)
 
@@ -283,12 +474,35 @@ defmodule Explorer.Chain.Address.CoinBalance do
       |> Chain.select_repo(options).one()
 
     if is_nil(transaction_hash) do
-      balance
-      |> preload_internal_transaction_query()
-      |> Chain.select_repo(options).one()
+      if chain_type() == :arc do
+        balance
+        |> preload_arc_native_token_transfer_query()
+        |> Chain.select_repo(options).one()
+      else
+        balance
+        |> preload_internal_transaction_query()
+        |> Chain.select_repo(options).one()
+      end
     else
       transaction_hash
     end
+  end
+
+  # On Arc, native-coin movement is emitted via EIP-7708 / NativeCoin* logs that
+  # don't show up in transaction `value` or internal transactions; the indexer
+  # normalizes them into `TokenTransfer` rows under the synthetic native token.
+  defp preload_arc_native_token_transfer_query(balance) do
+    {:ok, native_token_address_hash} = Chain.string_to_address_hash(arc_native_token_address())
+
+    TokenTransfer
+    |> where(
+      [tt],
+      tt.block_number == ^balance.block_number and
+        tt.token_contract_address_hash == ^native_token_address_hash and
+        (tt.from_address_hash == ^balance.address_hash or tt.to_address_hash == ^balance.address_hash)
+    )
+    |> select([tt], tt.transaction_hash)
+    |> limit(1)
   end
 
   defp preload_transaction_query(balance) do
@@ -318,11 +532,8 @@ defmodule Explorer.Chain.Address.CoinBalance do
         (is_nil(coalesce(type(internal_transaction.call_type_enum, :string), internal_transaction.call_type)) or
            coalesce(type(internal_transaction.call_type_enum, :string), internal_transaction.call_type) == ^"call") and
         internal_transaction.value > ^0 and is_nil(internal_transaction.error_id) and
-        (internal_transaction.to_address_hash == ^balance.address_hash or
-           as(:to_address_mapping).address_hash == ^balance.address_hash or
-           internal_transaction.from_address_hash == ^balance.address_hash or
+        (as(:to_address_mapping).address_hash == ^balance.address_hash or
            as(:from_address_mapping).address_hash == ^balance.address_hash or
-           internal_transaction.created_contract_address_hash == ^balance.address_hash or
            as(:created_contract_address_mapping).address_hash == ^balance.address_hash)
     )
     |> select([_internal_transaction, transaction], transaction.hash)
@@ -406,9 +617,20 @@ defmodule Explorer.Chain.Address.CoinBalance do
     )
   end
 
-  @doc false
-  def fetch_coin_balances(address_hash, %PagingOptions{page_size: page_size}) do
-    query =
+  @doc """
+  Builds a query returning up to `page_size` coin balance changes (rows whose
+  `delta` against the previous fetched balance is non-zero) for `address_hash`,
+  newest first, starting below the paging key.
+
+  The paging key is applied in the same query that computes `delta`, so it
+  filters rows before the window function runs. Each row's `delta` depends only
+  on older rows, so the result is the same as filtering afterwards, but a
+  condition outside the subquery cannot be pushed below the window function and
+  every next page would rescan the address history from the latest block.
+  """
+  @spec fetch_coin_balances(Hash.Address.t(), PagingOptions.t()) :: Ecto.Query.t()
+  def fetch_coin_balances(address_hash, %PagingOptions{page_size: page_size} = paging_options) do
+    base_query =
       from(
         cb in CoinBalance,
         where: cb.address_hash == ^address_hash,
@@ -419,8 +641,11 @@ defmodule Explorer.Chain.Address.CoinBalance do
         }
       )
 
+    query = page_coin_balances(base_query, paging_options)
+
     from(balance in subquery(query),
       where: balance.delta != 0,
+      order_by: [desc: balance.block_number],
       limit: ^page_size,
       select_merge: %{
         transaction_hash: nil

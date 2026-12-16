@@ -6,17 +6,12 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
   use Utils.CompileTimeEnvHelper,
     chain_identity: [:explorer, :chain_identity]
 
-  import ExUnit.CaptureLog
   import Mox
 
-  alias Ecto.Multi
   alias Explorer.{Chain, Repo}
-  alias Explorer.Chain.{Block, PendingBlockOperation, PendingTransactionOperation}
-  alias Explorer.Chain.Import.Runner.Blocks
+  alias Explorer.Chain.PendingBlockOperation
   alias Indexer.Fetcher.CoinBalance.Catchup, as: CoinBalanceCatchup
   alias Indexer.Fetcher.{InternalTransaction, PendingTransaction}
-  alias Indexer.Fetcher.TokenBalance.Current, as: TokenBalanceCurrent
-  alias Indexer.Fetcher.TokenBalance.Historical, as: TokenBalanceHistorical
 
   # MUST use global mode because we aren't guaranteed to get PendingTransactionFetcher's pid back fast enough to `allow`
   # it to use expectations and stubs from test's pid.
@@ -28,10 +23,49 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
     config = Application.get_env(:ethereum_jsonrpc, EthereumJSONRPC.Geth)
     Application.put_env(:ethereum_jsonrpc, EthereumJSONRPC.Geth, Keyword.put(config, :block_traceable?, true))
 
-    on_exit(fn -> Application.put_env(:ethereum_jsonrpc, EthereumJSONRPC.Geth, config) end)
+    # The block factory sequence starts at 0, so whichever test inserts the first block of a run
+    # would hit the genesis check in `InternalTransaction.run/2` and issue an unexpected block
+    # fetch. Point the check at a block number no test uses.
+    trace_first_block = Application.get_env(:indexer, :trace_first_block)
+    Application.put_env(:indexer, :trace_first_block, -1)
+
+    on_exit(fn ->
+      Application.put_env(:ethereum_jsonrpc, EthereumJSONRPC.Geth, config)
+      Application.put_env(:indexer, :trace_first_block, trace_first_block)
+    end)
   end
 
   @moduletag [capture_log: true, no_geth: true]
+
+  describe "import_timeout/0" do
+    setup do
+      initial_env = Application.get_env(:indexer, InternalTransaction)
+
+      on_exit(fn -> Application.put_env(:indexer, InternalTransaction, initial_env) end)
+
+      %{initial_env: initial_env || []}
+    end
+
+    test "defaults to a finite timeout when not configured", %{initial_env: initial_env} do
+      Application.put_env(:indexer, InternalTransaction, Keyword.delete(initial_env, :import_timeout))
+
+      timeout = InternalTransaction.import_timeout()
+
+      assert is_integer(timeout) and timeout > 0
+    end
+
+    test "returns the configured timeout", %{initial_env: initial_env} do
+      Application.put_env(:indexer, InternalTransaction, Keyword.put(initial_env, :import_timeout, 90_000))
+
+      assert InternalTransaction.import_timeout() == 90_000
+    end
+
+    test "0 disables the timeout", %{initial_env: initial_env} do
+      Application.put_env(:indexer, InternalTransaction, Keyword.put(initial_env, :import_timeout, 0))
+
+      assert InternalTransaction.import_timeout() == :infinity
+    end
+  end
 
   test "does not try to fetch pending transactions from Indexer.Fetcher.PendingTransaction", %{
     json_rpc_named_arguments: json_rpc_named_arguments
@@ -320,6 +354,179 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
       assert Repo.exists?(from(i in Chain.InternalTransaction, where: i.block_number == ^block_number))
     end
 
+    test "does not touch existing participant addresses but still stores created contracts", %{
+      json_rpc_named_arguments: json_rpc_named_arguments
+    } do
+      block = insert(:block)
+      transaction = insert(:transaction) |> with_block(block)
+      block_hash = block.hash
+      block_number = block.number
+      insert(:pending_block_operation, block_hash: block_hash, block_number: block_number)
+
+      # a participant that already exists with an older balance snapshot must not be upserted
+      # (bumping its block number row-locks hot addresses from every concurrent batch)
+      %Chain.Address{hash: participant_hash} =
+        insert(:address, fetched_coin_balance: 100, fetched_coin_balance_block_number: block_number - 10)
+
+      # a contract created in this block whose address already exists (e.g. a pre-funded CREATE2
+      # wallet) must still receive its code
+      %Chain.Address{hash: created_contract_hash} =
+        insert(:address, fetched_coin_balance_block_number: block_number - 10)
+
+      new_participant_hash_string = "0x1469b17ebf82fedf56f04109e5207bdc4554288c"
+      created_contract_code = "0x6080604052"
+
+      if json_rpc_named_arguments[:transport] == EthereumJSONRPC.Mox do
+        case Keyword.fetch!(json_rpc_named_arguments, :variant) do
+          EthereumJSONRPC.Nethermind ->
+            EthereumJSONRPC.Mox
+            |> expect(:json_rpc, fn [%{id: id, method: "trace_replayBlockTransactions"}], _options ->
+              {:ok,
+               [
+                 %{
+                   id: id,
+                   result: [
+                     %{
+                       "output" => "0x",
+                       "stateDiff" => nil,
+                       "trace" => [
+                         %{
+                           "action" => %{
+                             "callType" => "call",
+                             "from" => to_string(participant_hash),
+                             "gas" => "0x8600",
+                             "input" => "0xb118e2db0000000000000000000000000000000000000000000000000000000000000008",
+                             "to" => new_participant_hash_string,
+                             "value" => "0x174876e800"
+                           },
+                           "result" => %{"gasUsed" => "0x7d37", "output" => "0x"},
+                           "subtraces" => 1,
+                           "traceAddress" => [],
+                           "type" => "call"
+                         },
+                         %{
+                           "action" => %{
+                             "from" => to_string(participant_hash),
+                             "gas" => "0x32dcf",
+                             "init" => created_contract_code,
+                             "value" => "0x0"
+                           },
+                           "result" => %{
+                             "address" => to_string(created_contract_hash),
+                             "code" => created_contract_code,
+                             "gasUsed" => "0xb08"
+                           },
+                           "subtraces" => 0,
+                           "traceAddress" => [0],
+                           "type" => "create"
+                         }
+                       ],
+                       "transactionHash" => to_string(transaction.hash),
+                       "vmTrace" => nil
+                     }
+                   ]
+                 }
+               ]}
+            end)
+
+          EthereumJSONRPC.Geth ->
+            EthereumJSONRPC.Mox
+            |> expect(:json_rpc, fn [%{id: id, method: "debug_traceTransaction"}], _options ->
+              {:ok,
+               [
+                 %{
+                   id: id,
+                   result: [
+                     %{
+                       "blockNumber" => block.number,
+                       "transactionIndex" => 0,
+                       "transactionHash" => to_string(transaction.hash),
+                       "index" => 0,
+                       "traceAddress" => [],
+                       "type" => "call",
+                       "callType" => "call",
+                       "from" => to_string(participant_hash),
+                       "to" => new_participant_hash_string,
+                       "gas" => "0x8600",
+                       "gasUsed" => "0x7d37",
+                       "input" => "0xb118e2db0000000000000000000000000000000000000000000000000000000000000008",
+                       "output" => "0x",
+                       "value" => "0x174876e800"
+                     },
+                     %{
+                       "blockNumber" => block.number,
+                       "transactionIndex" => 0,
+                       "transactionHash" => to_string(transaction.hash),
+                       "index" => 1,
+                       "traceAddress" => [0],
+                       "type" => "create",
+                       "from" => to_string(participant_hash),
+                       "createdContractAddressHash" => to_string(created_contract_hash),
+                       "createdContractCode" => created_contract_code,
+                       "gas" => "0x32dcf",
+                       "gasUsed" => "0xb08",
+                       "init" => created_contract_code,
+                       "value" => "0x0"
+                     }
+                   ]
+                 }
+               ]}
+            end)
+
+          variant_name ->
+            raise ArgumentError, "Unsupported variant name (#{variant_name})"
+        end
+      end
+
+      CoinBalanceCatchup.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
+      start_token_balance_fetcher(json_rpc_named_arguments)
+
+      assert :ok == InternalTransaction.run([block_number], json_rpc_named_arguments)
+
+      assert nil == Repo.get(PendingBlockOperation, block_hash)
+
+      # existing participant: untouched
+      assert %Chain.Address{fetched_coin_balance_block_number: participant_block_number} =
+               Repo.get(Chain.Address, participant_hash)
+
+      assert participant_block_number == block_number - 10
+
+      created_contract = Repo.get(Chain.Address, created_contract_hash)
+
+      case @chain_identity do
+        {:zksync, _} ->
+          # zksync traces carry no created contract code (`Indexer.Transform.Addresses` does not
+          # extract it there), so the created contract is a plain participant: untouched as well
+          assert %Chain.Address{contract_code: nil, fetched_coin_balance_block_number: created_contract_block_number} =
+                   created_contract
+
+          assert created_contract_block_number == block_number - 10
+
+        _ ->
+          # created contract: code and block number stored even though the row already existed
+          assert %Chain.Address{contract_code: %Chain.Data{}, fetched_coin_balance_block_number: ^block_number} =
+                   created_contract
+      end
+
+      # new participant: inserted, its balance snapshot will be set by the coin balance fetcher
+      {:ok, new_participant_hash} = Chain.string_to_address_hash(new_participant_hash_string)
+
+      assert %Chain.Address{fetched_coin_balance_block_number: nil} = Repo.get(Chain.Address, new_participant_hash)
+
+      # balance fetching is still driven by the coin balance rows written for every participant
+      assert Repo.exists?(
+               from(cb in Chain.Address.CoinBalance,
+                 where: cb.address_hash == ^participant_hash and cb.block_number == ^block_number
+               )
+             )
+
+      assert Repo.exists?(
+               from(cb in Chain.Address.CoinBalance,
+                 where: cb.address_hash == ^new_participant_hash and cb.block_number == ^block_number
+               )
+             )
+    end
+
     test "retries fetching by transactions when fetching by block returns incorrect number of top-level calls", %{
       json_rpc_named_arguments: json_rpc_named_arguments
     } do
@@ -424,6 +631,24 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
              )
     end
 
+    test "retries a block left without a reply instead of importing it as traced", %{
+      json_rpc_named_arguments: json_rpc_named_arguments
+    } do
+      if json_rpc_named_arguments[:transport] == EthereumJSONRPC.Mox do
+        # the batch is answered, but the reply of the block is missing
+        expect(EthereumJSONRPC.Mox, :json_rpc, fn [_], _options -> {:ok, []} end)
+      end
+
+      block = insert(:block)
+      insert(:transaction) |> with_block(block)
+      block_hash = block.hash
+      insert(:pending_block_operation, block_hash: block_hash, block_number: block.number)
+
+      assert {:retry, [block.number]} == InternalTransaction.run([block.number], json_rpc_named_arguments)
+
+      assert %{block_hash: ^block_hash} = Repo.get(PendingBlockOperation, block_hash)
+    end
+
     test "handles failure by retrying only unique numbers", %{
       json_rpc_named_arguments: json_rpc_named_arguments
     } do
@@ -447,6 +672,8 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
   end
 
   if Application.compile_env(:explorer, :chain_type) == :arbitrum do
+    alias Explorer.Chain.PendingTransactionOperation
+
     test "fetches internal transactions from Arbitrum", %{
       json_rpc_named_arguments: json_rpc_named_arguments
     } do
@@ -560,6 +787,9 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
   # treated as token transfers), we need to fetch updated token balances after
   # parsing the internal transactions
   if @chain_identity == {:optimism, :celo} do
+    alias Indexer.Fetcher.TokenBalance.Current, as: TokenBalanceCurrent
+    alias Indexer.Fetcher.TokenBalance.Historical, as: TokenBalanceHistorical
+
     defp start_token_balance_fetcher(json_rpc_named_arguments) do
       TokenBalanceHistorical.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
       TokenBalanceCurrent.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
