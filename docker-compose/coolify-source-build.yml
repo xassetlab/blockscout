@@ -11,11 +11,12 @@
 # This is meant to run as a SEPARATE Coolify resource/instance from the one
 # using coolify.yml — same architecture, but:
 #   - backend is built (docker-compose/services/backend-source-build.yml)
-#     from this repo, and frontend is built
-#     (docker-compose/services/frontend-source-build.yml) from
-#     github.com/blockscout/frontend (a separate repo — Compose/BuildKit
-#     support a remote git URL as build.context directly, no submodule
-#     needed); visualizer and sig-provider still pull prebuilt images,
+#     from this repo, and frontend is built from
+#     github.com/blockscout/frontend source OFF this server and pulled from
+#     ghcr.io/geneticsayus/blockscout-frontend (see
+#     docker-compose/services/frontend-source-build.yml for why — building it
+#     here ran the Coolify VPS out of memory); visualizer and sig-provider
+#     still pull prebuilt images,
 #     unchanged (no source-build need identified for those yet).
 #   - Domains: use a real domain routed through Cloudflare (or any proxy that
 #     terminates TLS itself), NOT Coolify's auto-generated *.sslip.io ones.

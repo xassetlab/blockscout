@@ -1,34 +1,41 @@
 version: '3.9'
 
-# Variante de services/frontend.yml que builda a imagem a partir do código-fonte
-# do blockscout/frontend (https://github.com/blockscout/frontend) em vez de
-# puxar ghcr.io/blockscout/frontend.
+# Frontend do blockscout/frontend (https://github.com/blockscout/frontend)
+# compilado a partir do código-fonte da tag v2.11.4 — mas FORA do servidor do
+# Coolify, publicado em ghcr.io/geneticsayus/blockscout-frontend e só baixado aqui.
 #
-# Diferente do backend, o frontend não vive neste repositório — é um repo
-# Next.js separado. Compose/BuildKit suportam um repositório git remoto como
-# `build.context` diretamente (sem precisar de submodule nem de um clone
-# local): o `#v2.11.4` depois da URL fixa a tag, igual ao pin de versão que
-# backend-source-build.yml já faz para o backend.
+# Por que não compilar no servidor: o `next build` do frontend (com
+# NODE_OPTIONS=--max-old-space-size=8192 no Dockerfile dele), rodando junto com
+# a compilação Elixir do backend, esgota a RAM da VPS do Coolify. Em
+# 2026-12-16 isso derrubou dois deploys seguidos e, no segundo, travou o
+# servidor inteiro (Coolify e as outras apps de produção fora do ar por ~15
+# min) até o kernel matar o build. A imagem oficial ghcr.io/blockscout/frontend
+# não publica as tags v2.11.x (só `latest`), daí a imagem própria.
 #
-# Build args replicados de .github/workflows/publish-image.yml do frontend (o
-# workflow oficial que publica ghcr.io/blockscout/frontend) — são cosméticos
-# apenas (aparecem no rodapé da UI e em relatos de erro), não afetam
-# comportamento. GIT_COMMIT_SHA é o commit exato da tag v2.11.4
-# (`git ls-remote --tags https://github.com/blockscout/frontend.git v2.11.4`).
+# Para gerar uma versão nova (numa máquina com RAM sobrando; o servidor é
+# x86_64, então --platform linux/amd64 mesmo num Mac arm64):
+#   docker buildx build --platform linux/amd64 \
+#     --build-arg GIT_COMMIT_SHA=<sha curto da tag> --build-arg GIT_TAG=<tag> \
+#     -t ghcr.io/geneticsayus/blockscout-frontend:<tag> --push \
+#     'https://github.com/blockscout/frontend.git#<tag>'
+#   (GIT_COMMIT_SHA: `git ls-remote --tags https://github.com/blockscout/frontend.git <tag>`)
+# e trocar a tag abaixo. Os build args são cosméticos (rodapé da UI e relatos
+# de erro), replicados do .github/workflows/publish-image.yml do frontend.
 #
-# O runtime continua igual ao da imagem pré-compilada: toda a config
-# NEXT_PUBLIC_* (envs/common-frontend.env) é injetada em runtime pelo
-# entrypoint.sh da imagem (que gera assets/envs.js no boot do container), não
-# em build time — não precisa virar build arg.
+# Mesmo fora do servidor o build é pesado: a v2.11.4 foi gerada num clone local
+# da tag com `cpus: 2` acrescentado em `experimental` no next.config.js (por
+# padrão o Next abre um worker por CPU em "Collecting page data", e com 11 a
+# memória estourou) e com o Docker Desktop em 15 GB de RAM. Nesse caso, use o
+# diretório do clone como contexto no lugar da URL do git.
+#
+# O runtime é igual ao da imagem oficial: toda a config NEXT_PUBLIC_*
+# (envs/common-frontend.env) é injetada em runtime pelo entrypoint.sh da
+# imagem (que gera assets/envs.js no boot do container), não em build time —
+# a mesma imagem serve qualquer ambiente.
 services:
   frontend:
-    build:
-      context: https://github.com/blockscout/frontend.git#v2.11.4
-      dockerfile: Dockerfile
-      args:
-        GIT_COMMIT_SHA: '0f3b46f'
-        GIT_TAG: 'v2.11.4'
-    pull_policy: build
+    image: ghcr.io/geneticsayus/blockscout-frontend:v2.11.4
+    pull_policy: always
     restart: always
     container_name: 'frontend'
     env_file:
