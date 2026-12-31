@@ -103,6 +103,10 @@ services:
     restart: always
     container_name: 'db'
     command: postgres -c 'max_connections=200' -c 'client_connection_check_interval=60000'
+    # Limites: o servidor Oracle (4 núcleos, 24 GB) também roda a Metrix, o CRM
+    # e a rede Besu. Sem eles, a indexação toma todos os núcleos.
+    cpus: 1.5
+    mem_limit: 4g
     environment:
       - POSTGRES_DB=blockscout
       - POSTGRES_USER=blockscout
@@ -144,6 +148,9 @@ services:
     extends:
       file: ./services/backend-source-build.yml
       service: backend
+    # Ver o comentário sobre limites no serviço `db`.
+    cpus: 1.5
+    mem_limit: 4g
     links:
       - db:database
     expose:
@@ -188,6 +195,8 @@ services:
     extends:
       file: ./services/frontend-source-build.yml
       service: frontend
+    cpus: 1.0
+    mem_limit: 1g
     expose:
       - "3000"
     environment:

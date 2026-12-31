@@ -12,9 +12,9 @@ version: '3.9'
 # min) até o kernel matar o build. A imagem oficial ghcr.io/blockscout/frontend
 # não publica as tags versionadas (só `latest`), daí a imagem própria.
 #
-# Para gerar uma versão nova (numa máquina com RAM sobrando; o servidor é
-# x86_64, então --platform linux/amd64 mesmo num Mac arm64):
-#   docker buildx build --platform linux/amd64 \
+# Para gerar uma versão nova (numa máquina com RAM sobrando; o servidor atual,
+# no Oracle, é arm64; a tag v2.14.0 reúne amd64 e arm64):
+#   docker buildx build --platform linux/arm64 \
 #     --build-arg GIT_COMMIT_SHA=<sha curto da tag> --build-arg GIT_TAG=<tag> \
 #     -t ghcr.io/geneticsayus/blockscout-frontend:<tag> --push \
 #     'https://github.com/blockscout/frontend.git#<tag>'

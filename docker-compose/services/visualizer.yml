@@ -2,9 +2,11 @@ version: '3.9'
 
 services:
   visualizer:
-    image: ghcr.io/blockscout/visualizer:${VISUALIZER_DOCKER_TAG:-latest}
+    image: ghcr.io/blockscout/visualizer:${VISUALIZER_DOCKER_TAG:-main}
     pull_policy: always
-    platform: linux/amd64
+    # Sem `platform`: a imagem tem as versões amd64 e arm64, e o servidor Oracle
+    # (onde o Blockscout roda desde 2026-12-31) é arm64.
+    # A tag `latest` só existe em amd64; a `main` tem as duas.
     restart: always
     container_name: 'visualizer'
     env_file:

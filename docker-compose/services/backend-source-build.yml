@@ -14,13 +14,15 @@ version: '3.9'
 # apps; compilar ali (Elixir aqui, Next.js no frontend) já derrubou o servidor
 # inteiro (ver services/frontend-source-build.yml).
 #
-# Para gerar uma versão nova, da raiz do repositório (o servidor é x86_64):
-#   docker buildx build --platform linux/amd64 -f docker/Dockerfile \
+# Para gerar uma versão nova, da raiz do repositório (o servidor atual, no
+# Oracle, é arm64; num Mac arm64 o build é nativo):
+#   docker buildx build --platform linux/arm64 -f docker/Dockerfile \
 #     --build-arg RELEASE_VERSION=<x.y.z> --build-arg BLOCKSCOUT_VERSION=v<x.y.z> \
 #     --build-arg DECODE_NOT_A_CONTRACT_CALLS=false --build-arg MIXPANEL_URL= \
 #     --build-arg MIXPANEL_TOKEN= --build-arg AMPLITUDE_URL= --build-arg AMPLITUDE_API_KEY= \
 #     -t ghcr.io/geneticsayus/blockscout-backend:v<x.y.z> --push .
-# Num Mac arm64 o build roda emulado e o Erlang/OTP 29 quebra logo no
+# A tag v12.2.0 reúne amd64 e arm64 (`docker buildx imagetools create`).
+# Para gerar amd64 num Mac arm64 o build roda emulado e o Erlang/OTP 29 quebra logo no
 # `mix local.hex` (prim_tty / erlang:nif_error undef): use uma cópia do
 # docker/Dockerfile com `ENV ERL_FLAGS="+JMsingle true"` logo após o primeiro
 # FROM (só nas etapas de build; a imagem final não muda). Foi assim que a
