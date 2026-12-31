@@ -188,6 +188,13 @@ services:
       # doesn't depend on the host's firewall being open to itself.
       - CHAIN_RPC_URL=${CHAIN_RPC_URL:-http://95.217.216.219:8545/}
       - CHAIN_RPC_WS_URL=${CHAIN_RPC_WS_URL:-}
+      # O nó Besu só guarda o estado dos últimos 512 blocos. Os blocos 7818307 a
+      # 7826720 (lote grande de 16/12/2026, emitido com o Blockscout parado) não
+      # podem mais ser rastreados: o nó devolve `[]` e o Blockscout os reprocessa
+      # sem parar, o que saturava a CPU. Se acontecer de novo (Blockscout parado
+      # por mais de ~8 min com emissões no período), os blocos presos aparecem em
+      # `pending_block_operations`; exclua-os aqui.
+      - TRACE_BLOCK_RANGES=${TRACE_BLOCK_RANGES:-0..7818306,7826721..latest}
 
   frontend:
     depends_on:
