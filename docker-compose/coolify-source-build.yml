@@ -210,9 +210,13 @@ services:
       - VISUALIZER_HOST=${VISUALIZER_HOST:?set VISUALIZER_HOST in Coolify env vars — see this file's header comment}
 
   visualizer:
-    extends:
-      file: ./services/visualizer.yml
-      service: visualizer
+    # Imagem própria: a oficial para arm64 não inicia (ver visualizer/Dockerfile).
+    build:
+      context: ./visualizer
+    restart: always
+    container_name: 'visualizer'
+    env_file:
+      - ./envs/common-visualizer.env
     expose:
       - "8050"
     environment:
