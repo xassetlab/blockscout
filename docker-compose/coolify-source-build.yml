@@ -195,6 +195,10 @@ services:
       # por mais de ~8 min com emissões no período), os blocos presos aparecem em
       # `pending_block_operations`; exclua-os aqui.
       - TRACE_BLOCK_RANGES=${TRACE_BLOCK_RANGES:-0..7818306,7826721..latest}
+      # A rede não paga recompensa por bloco (todas valem 0), e para blocos antigos
+      # o nó responde vazio. Sem isto, o Blockscout repete ~1000 `trace_block` por
+      # segundo para sempre.
+      - INDEXER_DISABLE_BLOCK_REWARD_FETCHER=true
 
   frontend:
     depends_on:
