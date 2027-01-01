@@ -199,6 +199,9 @@ services:
       # o nó responde vazio. Sem isto, o Blockscout repete ~1000 `trace_block` por
       # segundo para sempre.
       - INDEXER_DISABLE_BLOCK_REWARD_FETCHER=true
+      # Mesmo motivo: 1,4 milhão de saldos históricos da moeda nativa que o nó não
+      # tem mais. O saldo atual continua sendo buscado ao abrir a página do endereço.
+      - INDEXER_DISABLE_ADDRESS_COIN_BALANCE_FETCHER=true
 
   frontend:
     depends_on:
